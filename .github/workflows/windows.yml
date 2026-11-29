@@ -19,6 +19,10 @@ jobs:
         shell: cmd
         run: build.bat ${{ matrix.compiler }}
 
+      - name: Unit tests (side columns)
+        shell: cmd
+        run: test_side.exe
+
       - name: Smoke test - cmd.exe
         shell: pwsh
         run: ./tests/smoke.ps1 -Expect HELLO_NTERM -Cmd 'cmd.exe /c echo HELLO_NTERM'

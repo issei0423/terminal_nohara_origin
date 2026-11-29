@@ -15,10 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wchar.h>
 
 #include "term.h"
 #include "boxdraw.h"
+#include "side.h"
 
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
@@ -30,6 +32,7 @@
 #define WM_CHILDEXIT (WM_APP + 2)
 #define TIMER_DRAW   1
 #define TIMER_BLINK  2
+#define TIMER_SIDE   3 /* re-read the side column data */
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
@@ -191,7 +194,7 @@ static int nextid = 1;
 static HWND hwnd;
 static HDC memdc;
 static HBITMAP membmp;
-static HFONT font[2], jpfont[2], uifont;
+static HFONT font[2], jpfont[2], uifont, uibold;
 static int cw, ch, ascent, ww, wh, pad, dpi = 96, fontsize;
 static int mx, mw; /* main column: x and width in pixels; left is [0,mx), right is [mx+mw,ww) */
 static int lay_l, lay_r, dragging; /* side widths (per mille); divider being dragged: 1 left, 2 right */
@@ -347,6 +350,9 @@ static void loadfonts(void)
 		if (!font[i] || !jpfont[i]) fatal(L"cannot create font");
 	}
 	if (uifont) DeleteObject(uifont);
+	if (uibold) DeleteObject(uibold);
+	uibold = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+	                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 	uifont = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 	                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 	memset(cov, 0, sizeof cov);
@@ -584,13 +590,313 @@ static void drawside(int x0, int w, const WCHAR *title, const WCHAR *note)
 	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 }
 
+/* ---------- left column: project and usage limits ---------- */
+
+static struct {
+	WCHAR dir[MAX_PATH];   /* the folder nterm was started in */
+	WCHAR repo[MAX_PATH];  /* repository (or folder) name */
+	WCHAR branch[256];
+	Usage claude, codex;
+	int hclaude, hcodex;
+	long long claude_at;   /* when statusline-last.json was written, unix seconds */
+} side;
+
+static long long ft2unix(FILETIME ft)
+{
+	ULARGE_INTEGER u;
+	u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+	return (long long)(u.QuadPart / 10000000ULL) - 11644473600LL;
+}
+
+/* read a whole file (or its last `tail` bytes), NUL terminated. Other programs may be writing it */
+static char *slurp(const WCHAR *path, DWORD tail, long long *mtime)
+{
+	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return NULL;
+	LARGE_INTEGER sz;
+	FILETIME ft;
+	char *b = NULL;
+	if (GetFileSizeEx(f, &sz)) {
+		LONGLONG n = sz.QuadPart;
+		DWORD got = 0;
+		if (n > tail) {
+			LARGE_INTEGER off;
+			off.QuadPart = n - tail;
+			SetFilePointerEx(f, off, NULL, FILE_BEGIN);
+			n = tail;
+		}
+		if ((b = malloc((size_t)n + 1)) != NULL) {
+			if (!ReadFile(f, b, (DWORD)n, &got, NULL)) got = 0;
+			b[got] = 0;
+		}
+	}
+	if (mtime && GetFileTime(f, NULL, NULL, &ft)) *mtime = ft2unix(ft);
+	CloseHandle(f);
+	return b;
+}
+
+static void u2w(const char *s, WCHAR *out, int n)
+{
+	if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, out, n)) out[0] = 0;
+	out[n - 1] = 0;
+}
+
+/* %ENV% if set, otherwise %USERPROFILE%\sub */
+static int homedir(const WCHAR *env, const WCHAR *sub, WCHAR *out)
+{
+	DWORD n = GetEnvironmentVariableW(env, out, MAX_PATH);
+	if (n && n < MAX_PATH) return 1;
+	n = GetEnvironmentVariableW(L"USERPROFILE", out, MAX_PATH);
+	if (!n || n + wcslen(sub) + 2 >= MAX_PATH) return 0;
+	wcscat(out, L"\\");
+	wcscat(out, sub);
+	return 1;
+}
+
+static const WCHAR *basename_w(const WCHAR *path)
+{
+	const WCHAR *b = wcsrchr(path, L'\\');
+	return b && b[1] ? b + 1 : path;
+}
+
+/* the git dir for the work tree at d (".git" folder, or the folder a worktree's ".git" file names) */
+static int find_gitdir(const WCHAR *d, WCHAR *gd)
+{
+	WCHAR p[MAX_PATH];
+	_snwprintf(p, MAX_PATH, L"%ls\\.git", d);
+	p[MAX_PATH - 1] = 0;
+	DWORD a = GetFileAttributesW(p);
+	if (a == INVALID_FILE_ATTRIBUTES) return 0;
+	if (a & FILE_ATTRIBUTE_DIRECTORY) { wcscpy(gd, p); return 1; }
+	char *t = slurp(p, 4096, NULL), g[MAX_PATH];
+	gd[0] = 0;
+	if (t && side_gitdir(t, g, sizeof g)) {
+		WCHAR w[MAX_PATH];
+		u2w(g, w, MAX_PATH);
+		if (w[0] && (w[1] == L':' || w[0] == L'\\' || w[0] == L'/')) wcscpy(gd, w);
+		else { _snwprintf(gd, MAX_PATH, L"%ls\\%ls", d, w); gd[MAX_PATH - 1] = 0; }
+		for (WCHAR *c = gd; *c; c++) if (*c == L'/') *c = L'\\';
+	}
+	free(t);
+	return 1; /* a repository even if the file could not be read */
+}
+
+static void load_repo(void)
+{
+	WCHAR d[MAX_PATH], gd[MAX_PATH];
+	wcscpy(d, side.dir);
+	side.branch[0] = 0;
+	for (;;) {
+		if (find_gitdir(d, gd)) {
+			wcscpy(side.repo, basename_w(d));
+			/* <main>\.git\worktrees\<name>: show the main repository's name */
+			WCHAR *wt = wcsstr(gd, L"\\.git\\worktrees\\");
+			if (wt) {
+				WCHAR m[MAX_PATH];
+				wcsncpy(m, gd, wt - gd);
+				m[wt - gd] = 0;
+				wcscpy(side.repo, basename_w(m));
+			}
+			if (gd[0]) {
+				WCHAR p[MAX_PATH];
+				char *h, b[256];
+				_snwprintf(p, MAX_PATH, L"%ls\\HEAD", gd);
+				p[MAX_PATH - 1] = 0;
+				if ((h = slurp(p, 4096, NULL)) && side_git_branch(h, b, sizeof b)) u2w(b, side.branch, 256);
+				free(h);
+			}
+			return;
+		}
+		WCHAR *up = wcsrchr(d, L'\\');
+		if (!up || !up[1]) break;                     /* reached a root such as C:\ */
+		if (up == d + 2 && d[1] == L':') up[1] = 0;   /* C:\x -> C:\ */
+		else *up = 0;
+	}
+	wcscpy(side.repo, basename_w(side.dir)); /* not a repository: the folder name */
+}
+
+/* the `max` newest entries of dir matching pat: folders by name (YYYY, MM, DD), files by time */
+static int listdir(const WCHAR *dir, const WCHAR *pat, int dirs, WCHAR (*out)[128], long long *mt, int max)
+{
+	WCHAR q[MAX_PATH];
+	WIN32_FIND_DATAW fd;
+	long long tbuf[16];
+	int n = 0;
+	if (!mt) mt = tbuf;
+	_snwprintf(q, MAX_PATH, L"%ls\\%ls", dir, pat);
+	q[MAX_PATH - 1] = 0;
+	HANDLE h = FindFirstFileW(q, &fd);
+	if (h == INVALID_HANDLE_VALUE) return 0;
+	do {
+		int isdir = !!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+		if (fd.cFileName[0] == L'.' || isdir != dirs || wcslen(fd.cFileName) >= 128) continue;
+		long long t = dirs ? 0 : ft2unix(fd.ftLastWriteTime);
+		int i = n;
+		if (n == max) { /* full: replace the oldest if this one is newer */
+			i = 0;
+			for (int k = 1; k < max; k++)
+				if (dirs ? wcscmp(out[k], out[i]) < 0 : mt[k] < mt[i]) i = k;
+			if (dirs ? wcscmp(fd.cFileName, out[i]) <= 0 : t <= mt[i]) continue;
+		} else {
+			n++;
+		}
+		wcscpy(out[i], fd.cFileName);
+		mt[i] = t;
+	} while (FindNextFileW(h, &fd));
+	FindClose(h);
+	for (int a = 1; a < n; a++) /* newest first */
+		for (int b = a; b > 0 && (dirs ? wcscmp(out[b], out[b - 1]) > 0 : mt[b] > mt[b - 1]); b--) {
+			WCHAR tw[128];
+			long long tt = mt[b];
+			wcscpy(tw, out[b]); wcscpy(out[b], out[b - 1]); wcscpy(out[b - 1], tw);
+			mt[b] = mt[b - 1]; mt[b - 1] = tt;
+		}
+	return n;
+}
+
+/* the newest Codex session log that carries rate_limits: sessions\YYYY\MM\DD\*.jsonl */
+static void load_codex(void)
+{
+	WCHAR root[MAX_PATH], yp[MAX_PATH], mp[MAX_PATH], dp[MAX_PATH], fp[MAX_PATH];
+	WCHAR y[2][128], m[2][128], d[4][128], f[6][128];
+	long long mt[6];
+	int tries = 0;
+	side.hcodex = 0;
+	if (!homedir(L"CODEX_HOME", L".codex", root) || wcslen(root) > MAX_PATH - 64) return;
+	wcscat(root, L"\\sessions");
+	int ny = listdir(root, L"*", 1, y, NULL, 2);
+	for (int iy = 0; iy < ny; iy++) {
+		_snwprintf(yp, MAX_PATH, L"%ls\\%ls", root, y[iy]);
+		int nm = listdir(yp, L"*", 1, m, NULL, 2);
+		for (int im = 0; im < nm; im++) {
+			_snwprintf(mp, MAX_PATH, L"%ls\\%ls", yp, m[im]);
+			int nd = listdir(mp, L"*", 1, d, NULL, 4);
+			for (int id = 0; id < nd; id++) {
+				_snwprintf(dp, MAX_PATH, L"%ls\\%ls", mp, d[id]);
+				int nf = listdir(dp, L"*.jsonl", 0, f, mt, 6);
+				for (int i = 0; i < nf; i++) {
+					if (++tries > 12) return;
+					_snwprintf(fp, MAX_PATH, L"%ls\\%ls", dp, f[i]);
+					fp[MAX_PATH - 1] = 0;
+					char *t = slurp(fp, 1024 * 1024, NULL);
+					int ok = t && side_codex_usage(t, &side.codex);
+					free(t);
+					if (ok) { side.hcodex = 1; return; }
+				}
+			}
+		}
+	}
+}
+
+static void load_side(void)
+{
+	WCHAR p[MAX_PATH];
+	load_repo();
+	side.hclaude = 0;
+	if (homedir(L"CLAUDE_CONFIG_DIR", L".claude", p) && wcslen(p) < MAX_PATH - 30) {
+		wcscat(p, L"\\statusline-last.json");
+		char *t = slurp(p, 1024 * 1024, &side.claude_at);
+		side.hclaude = t && side_claude_usage(t, &side.claude) > 0;
+		free(t);
+	}
+	load_codex();
+}
+
+static void sidetext(const WCHAR *s, int x, int y, int w, int h, HFONT f, uint32_t col, UINT fl)
+{
+	RECT r = { x, y, x + w, y + h };
+	SelectObject(memdc, f);
+	SetTextColor(memdc, cref(col));
+	DrawTextW(memdc, s, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | fl);
+}
+
+/* "戻り 14:05" today, "戻り 12/3 10:00" on another day */
+static void fmtreset(long long t, WCHAR *out, int n)
+{
+	time_t now = time(NULL), tt = (time_t)t;
+	struct tm a, *b;
+	b = localtime(&now);
+	if (!b) { out[0] = 0; return; }
+	a = *b;
+	if (!(b = localtime(&tt))) { out[0] = 0; return; }
+	if (a.tm_year == b->tm_year && a.tm_yday == b->tm_yday) _snwprintf(out, n, L"戻り %02d:%02d", b->tm_hour, b->tm_min);
+	else _snwprintf(out, n, L"戻り %d/%d %02d:%02d", b->tm_mon + 1, b->tm_mday, b->tm_hour, b->tm_min);
+	out[n - 1] = 0;
+}
+
+/* one AI: name, then a bar per window. Returns the y below it */
+static int drawusage(const WCHAR *name, int have, const Usage *u, long long at, int x, int y, int w)
+{
+	int lh = MulDiv(18, dpi, 96), bh = MulDiv(5, dpi, 96), gap = MulDiv(6, dpi, 96);
+	long long now = (long long)time(NULL);
+	sidetext(name, x, y, w, lh, uibold, cfg.fg, DT_LEFT);
+	if (have && at > 0 && now - at > 10 * 60) { /* the CLI has not written it for a while */
+		WCHAR ago[32];
+		long long mins = (now - at) / 60;
+		if (mins < 120) _snwprintf(ago, 32, L"%lld分前の値", mins);
+		else if (mins < 48 * 60) _snwprintf(ago, 32, L"%lld時間前の値", mins / 60);
+		else _snwprintf(ago, 32, L"%lld日前の値", mins / 1440);
+		ago[31] = 0;
+		sidetext(ago, x, y, w, lh, uifont, cfg.c[8], DT_RIGHT);
+	}
+	y += lh + gap / 2;
+	if (!have) { sidetext(L"—", x, y, w, lh, uifont, cfg.c[8], DT_LEFT); return y + lh + gap; }
+	for (int i = 0; i < 2; i++) {
+		const Limit *l = &u->l[i];
+		if (!l->ok) continue;
+		int done = l->resets > 0 && now >= l->resets; /* the window has rolled over since */
+		double pct = done ? 0 : l->pct;
+		char lb[32];
+		WCHAR wl[32], pc[16], rs[48];
+		side_window_label(l->minutes, lb, sizeof lb);
+		u2w(lb, wl, 32);
+		_snwprintf(pc, 16, L"%.0f%%", pct);
+		pc[15] = 0;
+		uint32_t col = pct < 70 ? cfg.c[2] : pct < 90 ? cfg.c[3] : cfg.c[1];
+		sidetext(wl, x, y, w, lh, uifont, cfg.c[8], DT_LEFT);
+		sidetext(pc, x, y, w, lh, uifont, done ? cfg.c[8] : col, DT_RIGHT);
+		y += lh;
+		fillrect(x, y, w, bh, mix(cfg.c[8], cfg.bar, 30));
+		int fw = (int)(w * pct / 100 + 0.5);
+		if (fw > 0) fillrect(x, y, fw, bh, col);
+		y += bh;
+		if (done) wcscpy(rs, L"戻り済み");
+		else if (l->resets > 0) fmtreset(l->resets, rs, 48);
+		else rs[0] = 0;
+		if (rs[0]) { sidetext(rs, x, y, w, lh, uifont, cfg.c[8], DT_LEFT); y += lh; }
+		y += gap;
+	}
+	return y + gap;
+}
+
+static void drawleft(int w)
+{
+	if (w <= 0) return;
+	int g = MulDiv(12, dpi, 96), x = g, iw = w - 2 * g, y = g, lh = MulDiv(18, dpi, 96), th = MulDiv(24, dpi, 96);
+	fillrect(0, 0, w, wh, cfg.bar);
+	if (iw < MulDiv(24, dpi, 96)) return; /* too narrow to say anything */
+	SetTextAlign(memdc, TA_LEFT | TA_TOP);
+	sidetext(side.repo, x, y, iw, th, uibold, cfg.fg, DT_LEFT);
+	y += th;
+	if (side.branch[0]) { sidetext(side.branch, x, y, iw, lh, uifont, cfg.c[6], DT_LEFT); y += lh; }
+	y += g;
+	fillrect(x, y, iw, 1, mix(cfg.c[8], cfg.bar, 35));
+	y += g;
+	sidetext(L"使用量", x, y, iw, lh, uifont, cfg.c[8], DT_LEFT);
+	y += lh + g / 2;
+	y = drawusage(L"Claude", side.hclaude, &side.claude, side.claude_at, x, y, iw);
+	drawusage(L"Codex", side.hcodex, &side.codex, 0, x, y, iw);
+	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+}
+
 static int divw(void) { return MulDiv(1, dpi, 96) ? MulDiv(1, dpi, 96) : 1; }
 
 static void drawsides(void)
 {
 	int d = divw(), rx = mx + mw;
 	uint32_t line = mix(cfg.c[8], cfg.bar, 45);
-	drawside(0, mx - d, L"プロジェクト", L"使用量（Claude・Codex）がここに入る");
+	drawleft(mx - d);
 	drawside(rx + d, ww - rx - d, L"端末 ｜ AIメモ ｜ グラフ", L"右の3つのタブがここに入る");
 	if (mx > 0) fillrect(mx - d, 0, d, wh, line);
 	if (rx < ww) fillrect(rx, 0, d, wh, line);
@@ -1041,7 +1347,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	}
 	case WM_TIMER:
 		if (wp == TIMER_DRAW) { KillTimer(h, TIMER_DRAW); timer_on = 0; render(); }
-		else if (wp == TIMER_BLINK && mainp) {
+		else if (wp == TIMER_SIDE && mainp) {
+			load_side();
+			drawsides();
+			InvalidateRect(h, NULL, FALSE);
+		} else if (wp == TIMER_BLINK && mainp) {
 			blink_on = !blink_on;
 			T->dirty[T->cy] = 1;
 			render();
@@ -1237,6 +1547,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	style_titlebar();
 	if (cfg.opacity < 100) setopacity(cfg.opacity);
 
+	GetCurrentDirectoryW(MAX_PATH, side.dir);
+	load_side();
+	SetTimer(hwnd, TIMER_SIDE, 30000, NULL);
 	if (!openpane()) { /* the window exists now, so pty messages have somewhere to go */
 		WCHAR msg[MAX_PATH + 64];
 		_snwprintf(msg, MAX_PATH + 64, L"cannot start: %ls", startcmd);

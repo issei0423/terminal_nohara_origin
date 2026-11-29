@@ -80,7 +80,7 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 - マウスレポート（X10 / 1002 / 1003 / SGR 1006）、bracketed paste、フォーカスイベント
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
 - 日本語入力（Windows は IMM、X11 は XIM）
-- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）、ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
+- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）、ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
 
 ## 意図的に入れていないもの
 

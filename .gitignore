@@ -1,5 +1,7 @@
 nterm
 nterm.exe
+test_side
+test_side.exe
 *.o
 *.obj
 dump.txt
