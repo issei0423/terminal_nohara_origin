@@ -1,4 +1,4 @@
-# Opens nterm with the demo, adds a second tab, and captures the window to screenshot.png.
+# Opens nterm with the demo (main column between the two side columns) and captures the window to screenshot.png.
 # The PNG is also printed as base64 between markers so it can be read from the CI log.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -16,9 +16,7 @@ Start-Sleep 6
 $p.Refresh()
 $h = $p.MainWindowHandle
 [W]::SetForegroundWindow($h) | Out-Null
-$ws = New-Object -ComObject WScript.Shell
-$ws.SendKeys('^+t'); Start-Sleep 4      # open a second tab
-$ws.SendKeys('^{TAB}'); Start-Sleep 2   # back to the first one
+Start-Sleep 1
 $r = New-Object W+RECT
 [W]::GetWindowRect($h, [ref]$r) | Out-Null
 $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)

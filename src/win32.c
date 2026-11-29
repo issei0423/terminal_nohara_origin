@@ -30,7 +30,6 @@
 #define WM_CHILDEXIT (WM_APP + 2)
 #define TIMER_DRAW   1
 #define TIMER_BLINK  2
-#define MAXTABS      32
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
@@ -63,6 +62,7 @@ static const Theme themes[] = {
 static struct {
 	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH];
 	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
+	int left, right; /* side column widths, per mille of the window */
 	unsigned c[16], fg, bg, cursor, sel, bar;
 } cfg;
 static WCHAR inipath[MAX_PATH];
@@ -141,6 +141,13 @@ static void load_settings(void)
 	if (cfg.pad < 0 || cfg.pad > 100) cfg.pad = 8;
 	if (cfg.linespace < 0 || cfg.linespace > 20) cfg.linespace = 2;
 
+	/* layout=left:main:right, e.g. 2:6:2 */
+	int la = 2, lb = 6, lc = 2;
+	INI_STR(L"layout", L"2:6:2", v, 256);
+	if (swscanf(v, L"%d:%d:%d", &la, &lb, &lc) != 3 || la < 0 || lb <= 0 || lc < 0) { la = 2; lb = 6; lc = 2; }
+	cfg.left = la * 1000 / (la + lb + lc);
+	cfg.right = lc * 1000 / (la + lb + lc);
+
 	INI_STR(L"theme", L"dark", v, 256);
 	const Theme *th = &themes[0];
 	for (size_t i = 0; i < sizeof themes / sizeof *themes; i++)
@@ -174,17 +181,20 @@ typedef struct {
 	char *buf;
 	size_t len, cap;
 	int posted;
-} Tab;
+} Pane;
 
-static Tab *tabs[MAXTABS];
-static int ntabs, cur, nextid = 1;
-#define T (tabs[cur]->t)
+/* one window = one project: the main terminal sits between two side columns */
+static Pane *mainp;
+static int nextid = 1;
+#define T (mainp->t)
 
 static HWND hwnd;
 static HDC memdc;
 static HBITMAP membmp;
 static HFONT font[2], jpfont[2], uifont;
-static int cw, ch, ascent, ww, wh, pad, tbh, dpi = 96, fontsize;
+static int cw, ch, ascent, ww, wh, pad, dpi = 96, fontsize;
+static int mx, mw; /* main column: x and width in pixels; left is [0,mx), right is [mx+mw,ww) */
+static int lay_l, lay_r, dragging; /* side widths (per mille); divider being dragged: 1 left, 2 right */
 static int timer_on, focused = 1, selecting, nclicks, blink_on = 1, opacity = 100;
 static DWORD lastclick;
 static WCHAR hisur;
@@ -206,18 +216,16 @@ static void fillrect(int x, int y, int w, int h, uint32_t rgb)
 	FillRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
 
-static Tab *findtab(int id, int *idx)
+static Pane *findpane(int id)
 {
-	for (int i = 0; i < ntabs; i++)
-		if (tabs[i]->id == id) { if (idx) *idx = i; return tabs[i]; }
-	return NULL;
+	return mainp && mainp->id == id ? mainp : NULL;
 }
 
 /* ---------- pty ---------- */
 
 static void ttywrite(void *ud, const char *s, size_t n)
 {
-	Tab *tb = ud;
+	Pane *tb = ud;
 	while (n > 0) {
 		DWORD w = 0;
 		if (!WriteFile(tb->pin, s, (DWORD)n, &w, NULL)) return;
@@ -235,12 +243,12 @@ static void sendstr(const char *s, size_t n)
 {
 	if (T->scroll) { T->scroll = 0; term_dirty_all(T); }
 	resetblink();
-	ttywrite(tabs[cur], s, n);
+	ttywrite(mainp, s, n);
 }
 
 static DWORD WINAPI reader(LPVOID arg)
 {
-	Tab *tb = arg;
+	Pane *tb = arg;
 	char *b = malloc(65536);
 	DWORD n;
 	while (b && ReadFile(tb->pout, b, 65536, &n, NULL) && n) {
@@ -262,13 +270,13 @@ static DWORD WINAPI reader(LPVOID arg)
 
 static DWORD WINAPI waiter(LPVOID arg)
 {
-	Tab *tb = arg;
+	Pane *tb = arg;
 	WaitForSingleObject(tb->proc, INFINITE);
 	PostMessageW(hwnd, WM_CHILDEXIT, (WPARAM)tb->id, 0);
 	return 0;
 }
 
-static int spawn(Tab *tb, const WCHAR *cmd)
+static int spawn(Pane *tb, const WCHAR *cmd)
 {
 	HANDLE inR, inW, outR, outW;
 	if (!CreatePipe(&inR, &inW, NULL, 0)) return 0;
@@ -308,7 +316,7 @@ static int spawn(Tab *tb, const WCHAR *cmd)
 	return 1;
 }
 
-static void drain(Tab *tb)
+static void drain(Pane *tb)
 {
 	char *data;
 	size_t n;
@@ -386,8 +394,8 @@ static int towide(uint32_t cp, WCHAR *w)
 
 /* ---------- drawing ---------- */
 
-static int gx(int x) { return pad + x * cw; }
-static int gy(int y) { return tbh + pad + y * ch; }
+static int gx(int x) { return mx + pad + x * cw; }
+static int gy(int y) { return pad + y * ch; }
 
 /* box drawing (U+2500..257F) and block elements (U+2580..259F) are drawn as shapes so that
  * they fill the cell exactly and connect across lines, whatever the font and line spacing */
@@ -488,9 +496,9 @@ static void drawrow(int y)
 	for (int x = 0; x < cols; x++)
 		term_cell_colors(T, x < n ? &l[x] : &blankc, x, y, &fgs[x], &bgs[x]);
 
-	/* the side padding takes the default background */
-	fillrect(0, py, pad, ch, cfg.bg);
-	fillrect(gx(cols), py, ww - gx(cols), ch, cfg.bg);
+	/* the main column's padding takes the default background */
+	fillrect(mx, py, pad, ch, cfg.bg);
+	fillrect(gx(cols), py, mx + mw - gx(cols), ch, cfg.bg);
 	for (int x = 0; x < cols;) {
 		int e = x + 1;
 		while (e < cols && bgs[e] == bgs[x]) e++;
@@ -559,44 +567,36 @@ static void drawcursor(void)
 	}
 }
 
-static void tabtitle(Tab *tb, int i, WCHAR *out, int n)
+/* the side columns. Placeholders for now; their contents come later (docs/layout.md) */
+static void drawside(int x0, int w, const WCHAR *title, const WCHAR *note)
 {
-	if (!tb->t->title[0] || !MultiByteToWideChar(CP_UTF8, 0, tb->t->title, -1, out, n))
-		_snwprintf(out, n, L"%d", i + 1);
-	out[n - 1] = 0;
-}
-
-static int tabwidth(void)
-{
-	int w = (ww - tbh) / (ntabs ? ntabs : 1), maxw = MulDiv(220, dpi, 96);
-	return w > maxw ? maxw : w;
-}
-
-static void drawtabbar(void)
-{
-	if (!tbh) return;
-	fillrect(0, 0, ww, tbh, cfg.bar);
-	int tw = tabwidth(), gap = MulDiv(6, dpi, 96);
+	if (w <= 0) return;
+	int g = MulDiv(12, dpi, 96), lh = MulDiv(22, dpi, 96);
+	fillrect(x0, 0, w, wh, cfg.bar);
 	SelectObject(memdc, uifont);
 	SetTextAlign(memdc, TA_LEFT | TA_TOP);
-	for (int i = 0; i < ntabs; i++) {
-		RECT r = { i * tw, 0, (i + 1) * tw, tbh };
-		if (i == cur) {
-			fillrect(r.left, 0, tw, tbh, cfg.bg);
-			fillrect(r.left, 0, tw, MulDiv(2, dpi, 96), cfg.cursor); /* accent line */
-		} else if (i > 0 && i - 1 != cur) {
-			fillrect(r.left, gap, 1, tbh - 2 * gap, cfg.c[8]);
-		}
-		WCHAR t[128];
-		tabtitle(tabs[i], i, t, 128);
-		SetTextColor(memdc, cref(i == cur ? cfg.fg : cfg.c[8]));
-		r.left += 2 * gap; r.right -= gap;
-		DrawTextW(memdc, t, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-	}
-	RECT pr = { ntabs * tw, 0, ntabs * tw + tbh, tbh };
+	RECT r = { x0 + g, g, x0 + w - g, g + lh };
+	SetTextColor(memdc, cref(cfg.fg));
+	DrawTextW(memdc, title, -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+	r.top += lh; r.bottom = wh - g;
 	SetTextColor(memdc, cref(cfg.c[8]));
-	DrawTextW(memdc, L"+", 1, &pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+	DrawTextW(memdc, note, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
 	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+}
+
+static int divw(void) { return MulDiv(1, dpi, 96) ? MulDiv(1, dpi, 96) : 1; }
+
+static void drawsides(void)
+{
+	int d = divw(), rx = mx + mw;
+	uint32_t line = mix(cfg.c[8], cfg.bar, 45);
+	drawside(0, mx - d, L"プロジェクト", L"使用量（Claude・Codex）がここに入る");
+	drawside(rx + d, ww - rx - d, L"端末 ｜ AIメモ ｜ グラフ", L"右の3つのタブがここに入る");
+	if (mx > 0) fillrect(mx - d, 0, d, wh, line);
+	if (rx < ww) fillrect(rx, 0, d, wh, line);
+	/* rows below the grid inside the main column */
+	int gb = gy(T->rows);
+	if (gb < wh) fillrect(mx, gb, mw, wh - gb, cfg.bg);
 }
 
 static void settitle(void)
@@ -608,7 +608,7 @@ static void settitle(void)
 
 static void render(void)
 {
-	if (!memdc || !ntabs) return;
+	if (!memdc || !mainp) return;
 	if (lastcy >= 0 && lastcy < T->rows) T->dirty[lastcy] = 1;
 	T->dirty[T->cy] = 1;
 	for (int y = 0; y < T->rows; y++) {
@@ -618,10 +618,7 @@ static void render(void)
 	}
 	drawcursor();
 	lastcy = T->cy;
-	int titles = 0;
-	for (int i = 0; i < ntabs; i++)
-		if (tabs[i]->t->title_changed) { tabs[i]->t->title_changed = 0; titles = 1; }
-	if (titles) { settitle(); drawtabbar(); }
+	if (T->title_changed) { T->title_changed = 0; settitle(); }
 	InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -651,33 +648,49 @@ static void style_titlebar(void)
 	if (!pDwmSet) return;
 	unsigned bg = cfg.bg;
 	BOOL dark = ((bg >> 16 & 255) * 299 + (bg >> 8 & 255) * 587 + (bg & 255) * 114) / 1000 < 128;
-	COLORREF cap = cref(tbh ? cfg.bar : cfg.bg), txt = cref(cfg.fg);
+	COLORREF cap = cref(cfg.bg), txt = cref(cfg.fg);
 	pDwmSet(hwnd, 20, &dark, sizeof dark); /* DWMWA_USE_IMMERSIVE_DARK_MODE */
 	pDwmSet(hwnd, 35, &cap, sizeof cap);   /* DWMWA_CAPTION_COLOR (Windows 11) */
 	pDwmSet(hwnd, 36, &txt, sizeof txt);   /* DWMWA_TEXT_COLOR (Windows 11) */
 }
 
-/* recompute the grid from the window size (after a resize, font or tab bar change) */
+/* split the window into left / main / right from lay_l and lay_r */
+static void columns(void)
+{
+	int minside = 0, minmain = 2 * pad + 20 * cw;
+	int l = MulDiv(ww, lay_l, 1000), r = MulDiv(ww, lay_r, 1000);
+	if (l < minside) l = minside;
+	if (r < minside) r = minside;
+	if (ww - l - r < minmain) { /* window too narrow: shrink the sides evenly */
+		int over = minmain - (ww - l - r), sum = l + r;
+		if (sum > 0) { l -= MulDiv(over, l, sum); r -= MulDiv(over, r, sum); }
+		if (l < 0) l = 0;
+		if (r < 0) r = 0;
+	}
+	mx = l;
+	mw = ww - l - r;
+	if (mw < 1) mw = 1;
+}
+
+/* recompute the grid from the window size (after a resize, font or layout change) */
 static void relayout(void)
 {
-	if (ww <= 0 || wh <= 0) return;
-	int otbh = tbh;
-	tbh = ntabs > 1 ? MulDiv(32, dpi, 96) : 0;
-	if (tbh != otbh) style_titlebar();
+	if (ww <= 0 || wh <= 0 || !mainp) return;
 	makebuffer();
-	int cols = (ww - 2 * pad) / cw, rows = (wh - tbh - 2 * pad) / ch;
+	columns();
+	int cols = (mw - 2 * pad) / cw, rows = (wh - 2 * pad) / ch;
 	if (cols < 2) cols = 2;
 	if (rows < 1) rows = 1;
-	for (int i = 0; i < ntabs; i++) {
-		term_resize(tabs[i]->t, cols, rows);
-		term_dirty_all(tabs[i]->t);
-		if (tabs[i]->pc) {
+	if (cols != T->cols || rows != T->rows) {
+		term_resize(T, cols, rows);
+		if (mainp->pc) {
 			COORD sz = { (SHORT)cols, (SHORT)rows };
-			pResizePC(tabs[i]->pc, sz);
+			pResizePC(mainp->pc, sz);
 		}
 	}
+	term_dirty_all(T);
 	lastcy = -1;
-	drawtabbar();
+	drawsides();
 	render();
 }
 
@@ -708,19 +721,6 @@ static void setopacity(int pct)
 	}
 }
 
-static void switchtab(int i)
-{
-	if (i < 0 || i >= ntabs || i == cur) return;
-	term_sel_clear(T);
-	selecting = 0;
-	cur = i;
-	term_dirty_all(T);
-	lastcy = -1;
-	settitle();
-	drawtabbar();
-	render();
-}
-
 /* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test) */
 static void dumpscreen(Term *t)
 {
@@ -742,37 +742,38 @@ static void dumpscreen(Term *t)
 	fclose(f);
 }
 
-/* ---------- tabs ---------- */
+/* ---------- the main pane ---------- */
 
-static int newtab(void)
+static int openpane(void)
 {
-	if (ntabs >= MAXTABS) return 0;
-	int cols = ntabs ? T->cols : cfg.cols, rows = ntabs ? T->rows : cfg.rows;
-	Tab *tb = calloc(1, sizeof *tb);
+	Pane *tb = calloc(1, sizeof *tb);
 	if (!tb) return 0;
 	tb->id = nextid++;
 	InitializeCriticalSection(&tb->lock);
-	tb->t = term_new(cols, rows, cfg.scrollback, ttywrite, tb);
-	if (!tb->t) { free(tb); return 0; }
+	tb->t = term_new(cfg.cols, cfg.rows, cfg.scrollback, ttywrite, tb);
+	if (!tb->t) { DeleteCriticalSection(&tb->lock); free(tb); return 0; }
 	term_set_colors(tb->t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
 	term_set_selection_color(tb->t, cfg.sel);
+	mainp = tb; /* before spawn: relayout sizes the grid to the window */
+	RECT cr;
+	GetClientRect(hwnd, &cr);
+	ww = cr.right; wh = cr.bottom;
+	relayout();
 	if (!spawn(tb, startcmd)) {
+		mainp = NULL;
 		term_free(tb->t);
 		DeleteCriticalSection(&tb->lock);
 		free(tb);
 		return 0;
 	}
-	if (ntabs) term_sel_clear(T);
-	tabs[ntabs++] = tb;
-	cur = ntabs - 1;
 	settitle();
-	relayout();
 	return 1;
 }
 
-static void closetab(int i)
+static void closepane(void)
 {
-	Tab *tb = tabs[i];
+	Pane *tb = mainp;
+	if (!tb) return;
 	TerminateProcess(tb->proc, 0);
 	if (tb->pc) pClosePC(tb->pc);
 	HANDLE th[2] = { tb->rth, tb->wth };
@@ -783,14 +784,8 @@ static void closetab(int i)
 	term_free(tb->t);
 	free(tb->buf);
 	free(tb);
-	memmove(&tabs[i], &tabs[i + 1], (ntabs - i - 1) * sizeof *tabs);
-	ntabs--;
-	if (!ntabs) { DestroyWindow(hwnd); return; }
-	if (cur > i || cur >= ntabs) cur--;
-	if (cur < 0) cur = 0;
-	selecting = 0;
-	settitle();
-	relayout();
+	mainp = NULL;
+	DestroyWindow(hwnd);
 }
 
 /* ---------- clipboard ---------- */
@@ -885,20 +880,16 @@ static int kmods(void)
 static int keydown(WPARAM vk)
 {
 	int mods = kmods(), k = 0;
-	if (!ntabs) return 0;
+	if (!mainp) return 0;
 	if (vk == VK_F4 && mods == TM_ALT) return 0; /* let Alt+F4 close the window */
 	if (mods == (TM_CTRL | TM_SHIFT)) {
 		switch (vk) {
 		case 'C': copy_sel(); return 1;
 		case 'V': paste_clip(); return 1;
-		case 'T': newtab(); return 1;
-		case 'W': closetab(cur); return 1;
-		case VK_TAB: switchtab((cur + ntabs - 1) % ntabs); return 1;
 		}
 	}
 	if (mods == TM_CTRL) {
 		switch (vk) {
-		case VK_TAB: switchtab((cur + 1) % ntabs); return 1;
 		case VK_OEM_PLUS: case VK_ADD: setfontsize(fontsize + 1); return 1;
 		case VK_OEM_MINUS: case VK_SUBTRACT: setfontsize(fontsize - 1); return 1;
 		case '0': case VK_NUMPAD0: setfontsize(cfg.size); return 1;
@@ -938,7 +929,7 @@ static void charin(WCHAR c, int alt)
 {
 	char b[8];
 	uint32_t cp = c;
-	if (!ntabs) return;
+	if (!mainp) return;
 	if (c >= 0xd800 && c <= 0xdbff) { hisur = c; return; }
 	if (c >= 0xdc00 && c <= 0xdfff) {
 		if (!hisur) return;
@@ -951,25 +942,41 @@ static void charin(WCHAR c, int alt)
 	sendstr(b, n);
 }
 
-static void tabbar_click(UINT msg, int px)
+/* which divider is under px: 1 left, 2 right, 0 none */
+static int ondivider(int px)
 {
-	int tw = tabwidth(), i = px / tw;
-	if (i >= ntabs) {
-		if (msg == WM_LBUTTONDOWN && px < ntabs * tw + tbh) newtab();
-		return;
-	}
-	if (msg == WM_LBUTTONDOWN) switchtab(i);
-	else if (msg == WM_MBUTTONDOWN) closetab(i);
+	int hit = MulDiv(4, dpi, 96), rx = mx + mw;
+	if (px >= mx - hit - divw() && px <= mx + hit) return 1;
+	if (px >= rx - hit && px <= rx + divw() + hit) return 2;
+	return 0;
 }
+
+static void dragdivider(int px)
+{
+	int pm = ww > 0 ? MulDiv(px, 1000, ww) : 0;
+	if (pm < 0) pm = 0;
+	if (pm > 1000) pm = 1000;
+	if (dragging == 1) lay_l = pm > 450 ? 450 : pm;
+	else lay_r = 1000 - pm > 450 ? 450 : 1000 - pm;
+	relayout();
+}
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 {
 	int px = (short)LOWORD(lp), py = (short)HIWORD(lp);
-	if (py < tbh && !selecting && (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN)) {
-		tabbar_click(msg, px);
+	if (dragging) {
+		if (msg == WM_MOUSEMOVE) dragdivider(px);
+		else if (msg == WM_LBUTTONUP) { dragging = 0; ReleaseCapture(); }
 		return;
 	}
-	int x = px < pad ? 0 : (px - pad) / cw, y = py < tbh + pad ? 0 : (py - tbh - pad) / ch;
+	if (msg == WM_LBUTTONDOWN && !selecting && (dragging = ondivider(px))) { SetCapture(hwnd); return; }
+	int inmain = px >= mx && px < mx + mw;
+	if (!inmain && !selecting) return; /* the side columns have no input yet */
+	int x = clampi((px - mx - pad) / cw, 0, T->cols - 1), y = clampi((py - pad) / ch, 0, T->rows - 1);
+	if (px < mx + pad) x = 0;
+	if (py < pad) y = 0;
 	int mods = (wp & MK_SHIFT ? TM_SHIFT : 0) | (wp & MK_CONTROL ? TM_CTRL : 0) |
 	           (GetKeyState(VK_MENU) < 0 ? TM_ALT : 0);
 	int b = -1, press = 0;
@@ -1028,28 +1035,27 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	if (!hwnd) hwnd = h;
 	switch (msg) {
 	case WM_PTY: {
-		Tab *tb = findtab((int)wp, NULL);
+		Pane *tb = findpane((int)wp);
 		if (tb) { drain(tb); schedule(); }
 		return 0;
 	}
 	case WM_TIMER:
 		if (wp == TIMER_DRAW) { KillTimer(h, TIMER_DRAW); timer_on = 0; render(); }
-		else if (wp == TIMER_BLINK && ntabs) {
+		else if (wp == TIMER_BLINK && mainp) {
 			blink_on = !blink_on;
 			T->dirty[T->cy] = 1;
 			render();
 		}
 		return 0;
 	case WM_CHILDEXIT: {
-		int i;
-		Tab *tb = findtab((int)wp, &i);
+		Pane *tb = findpane((int)wp);
 		if (!tb) return 0;
 		/* closing the pseudo console flushes its last output; let the reader drain it */
 		if (tb->pc) { pClosePC(tb->pc); tb->pc = NULL; }
 		WaitForSingleObject(tb->rth, 3000);
 		drain(tb);
-		if (ntabs == 1) dumpscreen(tb->t);
-		closetab(i);
+		dumpscreen(tb->t);
+		closepane();
 		return 0;
 	}
 	case WM_PAINT: {
@@ -1078,22 +1084,22 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		resize(cr.right, cr.bottom);
 		return 0;
 	}
-	case WM_SETFOCUS: focused = 1; resetblink(); if (ntabs) { term_focus(T, 1); schedule(); } return 0;
-	case WM_KILLFOCUS: focused = 0; if (ntabs) { term_focus(T, 0); schedule(); } return 0;
+	case WM_SETFOCUS: focused = 1; resetblink(); if (mainp) { term_focus(T, 1); schedule(); } return 0;
+	case WM_KILLFOCUS: focused = 0; if (mainp) { term_focus(T, 0); schedule(); } return 0;
 	case WM_CHAR: charin((WCHAR)wp, 0); return 0;
 	case WM_SYSCHAR: charin((WCHAR)wp, 1); return 0;
 	case WM_IME_STARTCOMPOSITION:
-		if (ntabs) ime_position();
+		if (mainp) ime_position();
 		break;
 	case WM_MOUSEWHEEL: {
-		if (!ntabs) return 0;
+		if (!mainp) return 0;
 		POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
 		ScreenToClient(h, &p);
 		int up = GET_WHEEL_DELTA_WPARAM(wp) > 0, ks = GET_KEYSTATE_WPARAM(wp);
 		if ((ks & MK_CONTROL) && (ks & MK_SHIFT)) { setopacity(opacity + (up ? 5 : -5)); return 0; }
 		if (ks & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
-		if (p.y < tbh) { switchtab((cur + (up ? ntabs - 1 : 1)) % ntabs); return 0; }
-		int x = (p.x - pad) / cw, y = (p.y - tbh - pad) / ch;
+		if (p.x < mx || p.x >= mx + mw) return 0; /* the side columns do not scroll yet */
+		int x = clampi((p.x - mx - pad) / cw, 0, T->cols - 1), y = clampi((p.y - pad) / ch, 0, T->rows - 1);
 		if (term_mouse(T, ME_PRESS, up ? 64 : 65, x, y, ks & MK_SHIFT ? TM_SHIFT : 0)) return 0;
 		if (T->alt) { for (int i = 0; i < 3; i++) term_key(T, up ? TK_UP : TK_DOWN, 0); }
 		else { term_scroll_view(T, up ? 3 : -3); schedule(); }
@@ -1104,18 +1110,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			POINT p;
 			GetCursorPos(&p);
 			ScreenToClient(h, &p);
-			SetCursor(LoadCursorW(NULL, (LPCWSTR)(p.y < tbh ? IDC_ARROW : IDC_IBEAM)));
+			LPCWSTR c = (dragging || ondivider(p.x)) ? IDC_SIZEWE : (p.x >= mx && p.x < mx + mw) ? IDC_IBEAM : IDC_ARROW;
+			SetCursor(LoadCursorW(NULL, c));
 			return TRUE;
 		}
 		break;
 	case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
 	case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MOUSEMOVE:
-		if (ntabs) mouse(msg, wp, lp);
+		if (mainp) mouse(msg, wp, lp);
 		return 0;
 	case WM_CLOSE:
-		if (!ntabs) { DestroyWindow(h); return 0; }
-		while (ntabs > 1) closetab(ntabs - 1);
-		closetab(0); /* destroys the window */
+		if (!mainp) { DestroyWindow(h); return 0; }
+		closepane(); /* destroys the window */
 		return 0;
 	case WM_DESTROY:
 		PostQuitMessage(0);
@@ -1125,6 +1131,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ---------- startup ---------- */
+
+/* client width that leaves cfg.cols columns for the main terminal */
+static int winwidth(void)
+{
+	int main = 2 * pad + cfg.cols * cw, side = lay_l + lay_r;
+	int w = side < 1000 ? MulDiv(main, 1000, 1000 - side) : main;
+	RECT wa; /* keep the side columns on screen: no wider than 95% of the work area */
+	if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0) && w > (wa.right - wa.left) * 95 / 100)
+		w = (wa.right - wa.left) * 95 / 100;
+	return w;
+}
 
 static WCHAR *build_cmdline(int argc, WCHAR **argv, int start)
 {
@@ -1193,6 +1210,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	dpi = GetDeviceCaps(sdc, LOGPIXELSY);
 	ReleaseDC(NULL, sdc);
 	fontsize = cfg.size;
+	lay_l = cfg.left; lay_r = cfg.right;
 	loadfonts();
 
 	WNDCLASSW wc;
@@ -1204,7 +1222,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	wc.lpszClassName = L"nterm";
 	RegisterClassW(&wc);
 
-	RECT r = { 0, 0, 2 * pad + cfg.cols * cw, 2 * pad + cfg.rows * ch };
+	RECT r = { 0, 0, winwidth(), 2 * pad + cfg.rows * ch };
 	AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
 	hwnd = CreateWindowW(L"nterm", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
 	                     r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
@@ -1212,18 +1230,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	if (getdpi && (int)getdpi(hwnd) != dpi) { /* opened on a monitor with another scale */
 		dpi = getdpi(hwnd);
 		loadfonts();
-		RECT r2 = { 0, 0, 2 * pad + cfg.cols * cw, 2 * pad + cfg.rows * ch };
+		RECT r2 = { 0, 0, winwidth(), 2 * pad + cfg.rows * ch };
 		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
 		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
 	}
 	style_titlebar();
 	if (cfg.opacity < 100) setopacity(cfg.opacity);
 
-	RECT cr;
-	GetClientRect(hwnd, &cr);
-	ww = cr.right; wh = cr.bottom;
-	makebuffer();
-	if (!newtab()) { /* the window exists now, so pty messages have somewhere to go */
+	if (!openpane()) { /* the window exists now, so pty messages have somewhere to go */
 		WCHAR msg[MAX_PATH + 64];
 		_snwprintf(msg, MAX_PATH + 64, L"cannot start: %ls", startcmd);
 		msg[MAX_PATH + 63] = 0;
