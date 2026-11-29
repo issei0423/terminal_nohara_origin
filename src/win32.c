@@ -30,9 +30,11 @@
 #endif
 #define WM_PTY       (WM_APP + 1)
 #define WM_CHILDEXIT (WM_APP + 2)
+#define WM_GRAPH     (WM_APP + 3) /* git log output is ready */
 #define TIMER_DRAW   1
 #define TIMER_BLINK  2
 #define TIMER_SIDE   3 /* re-read the side column data */
+#define TIMER_GRAPH  4 /* look for changes in .git */
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
@@ -63,7 +65,7 @@ static const Theme themes[] = {
 };
 
 static struct {
-	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH];
+	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH], sideshell[MAX_PATH];
 	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
 	int left, right; /* side column widths, per mille of the window */
 	unsigned c[16], fg, bg, cursor, sel, bar;
@@ -129,6 +131,7 @@ static void load_settings(void)
 	INI_STR(L"font_jp", L"", cfg.jpfont, LF_FACESIZE);
 	if (!cfg.jpfont[0]) pick_font(cfg.jpfont, jpfonts);
 	INI_STR(L"shell", L"", cfg.shell, MAX_PATH);
+	INI_STR(L"side_shell", L"powershell.exe -NoLogo", cfg.sideshell, MAX_PATH);
 	cfg.size = INI_INT(L"size", 12);
 	cfg.pad = INI_INT(L"padding", 8);
 	cfg.opacity = INI_INT(L"opacity", 100);
@@ -184,12 +187,21 @@ typedef struct {
 	char *buf;
 	size_t len, cap;
 	int posted;
+	int x, y, w, h; /* area in the window, padding included */
+	int lastcy;     /* cursor row at the last render */
+	int pty;        /* a process is attached */
+	int dead;       /* its process has exited (right terminal: Enter starts it again) */
 } Pane;
 
-/* one window = one project: the main terminal sits between two side columns */
-static Pane *mainp;
+/* one window = one project. The main terminal sits between two side columns; the right column
+ * has tabs: a second terminal, the AI memo and the commit graph (a terminal fed by git log) */
+static Pane *mainp, *rtermp, *graphp;
+static Pane *focusp; /* gets the keyboard */
+static Pane *DP;     /* the pane being drawn */
+static Pane *selp;   /* the pane of the last mouse selection */
+static int rtab, rvis, tbh; /* right tab (0 terminal, 1 AI memo, 2 graph), right column shown, tab strip height */
 static int nextid = 1;
-#define T (mainp->t)
+#define T (focusp->t)
 
 static HWND hwnd;
 static HDC memdc;
@@ -210,6 +222,8 @@ static void fatal(const WCHAR *msg)
 	ExitProcess(1);
 }
 
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
 static COLORREF cref(uint32_t rgb) { return RGB(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255); }
 
 static void fillrect(int x, int y, int w, int h, uint32_t rgb)
@@ -221,7 +235,10 @@ static void fillrect(int x, int y, int w, int h, uint32_t rgb)
 
 static Pane *findpane(int id)
 {
-	return mainp && mainp->id == id ? mainp : NULL;
+	Pane *ps[3] = { mainp, rtermp, graphp };
+	for (int i = 0; i < 3; i++)
+		if (ps[i] && ps[i]->id == id) return ps[i];
+	return NULL;
 }
 
 /* ---------- pty ---------- */
@@ -229,6 +246,7 @@ static Pane *findpane(int id)
 static void ttywrite(void *ud, const char *s, size_t n)
 {
 	Pane *tb = ud;
+	if (!tb->pty || tb->dead) return; /* the graph, or a terminal whose process has gone */
 	while (n > 0) {
 		DWORD w = 0;
 		if (!WriteFile(tb->pin, s, (DWORD)n, &w, NULL)) return;
@@ -246,7 +264,7 @@ static void sendstr(const char *s, size_t n)
 {
 	if (T->scroll) { T->scroll = 0; term_dirty_all(T); }
 	resetblink();
-	ttywrite(mainp, s, n);
+	ttywrite(focusp, s, n);
 }
 
 static DWORD WINAPI reader(LPVOID arg)
@@ -314,6 +332,8 @@ static int spawn(Pane *tb, const WCHAR *cmd)
 	}
 	CloseHandle(pi.hThread);
 	tb->proc = pi.hProcess;
+	tb->pty = 1;
+	tb->dead = 0;
 	tb->rth = CreateThread(NULL, 0, reader, tb, 0, NULL);
 	tb->wth = CreateThread(NULL, 0, waiter, tb, 0, NULL);
 	return 1;
@@ -400,8 +420,8 @@ static int towide(uint32_t cp, WCHAR *w)
 
 /* ---------- drawing ---------- */
 
-static int gx(int x) { return mx + pad + x * cw; }
-static int gy(int y) { return pad + y * ch; }
+static int gx(int x) { return DP->x + pad + x * cw; }
+static int gy(int y) { return DP->y + pad + y * ch; }
 
 /* box drawing (U+2500..257F) and block elements (U+2580..259F) are drawn as shapes so that
  * they fill the cell exactly and connect across lines, whatever the font and line spacing */
@@ -487,8 +507,8 @@ static void drawrow(int y)
 	static WCHAR *wb;
 	static INT *dx;
 	static int cap;
-	int n, cols = T->cols, py = gy(y);
-	const Cell *l = term_line(T, y, &n);
+	int n, cols = DP->t->cols, py = gy(y);
+	const Cell *l = term_line(DP->t, y, &n);
 	Cell blankc = { ' ', COL_DEFFG, COL_DEFBG, 0 };
 
 	if (cap < cols) {
@@ -500,11 +520,11 @@ static void drawrow(int y)
 		if (!fgs || !bgs || !wb || !dx) fatal(L"out of memory");
 	}
 	for (int x = 0; x < cols; x++)
-		term_cell_colors(T, x < n ? &l[x] : &blankc, x, y, &fgs[x], &bgs[x]);
+		term_cell_colors(DP->t, x < n ? &l[x] : &blankc, x, y, &fgs[x], &bgs[x]);
 
-	/* the main column's padding takes the default background */
-	fillrect(mx, py, pad, ch, cfg.bg);
-	fillrect(gx(cols), py, mx + mw - gx(cols), ch, cfg.bg);
+	/* the pane's padding takes the default background */
+	fillrect(DP->x, py, pad, ch, cfg.bg);
+	fillrect(gx(cols), py, DP->x + DP->w - gx(cols), ch, cfg.bg);
 	for (int x = 0; x < cols;) {
 		int e = x + 1;
 		while (e < cols && bgs[e] == bgs[x]) e++;
@@ -547,47 +567,28 @@ static void drawrow(int y)
 	}
 }
 
-static int lastcy = -1;
-
 static void drawcursor(void)
 {
-	if (!term_cursor_visible(T)) return;
-	int x = T->cx, y = T->cy, px = gx(x), py = gy(y);
-	const Cell *c = &T->line[y][x];
+	if (!term_cursor_visible(DP->t)) return;
+	int x = DP->t->cx, y = DP->t->cy, px = gx(x), py = gy(y);
+	const Cell *c = &DP->t->line[y][x];
 	int w = c->attr & A_WIDE ? 2 * cw : cw, th = MulDiv(2, dpi, 96);
-	if (!focused) {
+	if (!focused || DP != focusp) {
 		RECT r = { px, py, px + w, py + ch };
-		SetDCBrushColor(memdc, cref(T->curcol));
+		SetDCBrushColor(memdc, cref(DP->t->curcol));
 		FrameRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 		return;
 	}
 	if (cfg.blink && !blink_on) return;
-	if (T->cursorshape == CUR_BAR) {
-		fillrect(px, py, th, ch, T->curcol);
-	} else if (T->cursorshape == CUR_UNDERLINE) {
-		fillrect(px, py + ch - th, w, th, T->curcol);
+	if (DP->t->cursorshape == CUR_BAR) {
+		fillrect(px, py, th, ch, DP->t->curcol);
+	} else if (DP->t->cursorshape == CUR_UNDERLINE) {
+		fillrect(px, py + ch - th, w, th, DP->t->curcol);
 	} else {
-		fillrect(px, py, w, ch, T->curcol);
+		fillrect(px, py, w, ch, DP->t->curcol);
 		if (c->cp != ' ' && c->cp && !(c->attr & A_WDUMMY))
-			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, !!(c->attr & A_BOLD), term_rgb(T, COL_DEFBG), T->curcol);
+			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, !!(c->attr & A_BOLD), term_rgb(DP->t, COL_DEFBG), DP->t->curcol);
 	}
-}
-
-/* the side columns. Placeholders for now; their contents come later (docs/layout.md) */
-static void drawside(int x0, int w, const WCHAR *title, const WCHAR *note)
-{
-	if (w <= 0) return;
-	int g = MulDiv(12, dpi, 96), lh = MulDiv(22, dpi, 96);
-	fillrect(x0, 0, w, wh, cfg.bar);
-	SelectObject(memdc, uifont);
-	SetTextAlign(memdc, TA_LEFT | TA_TOP);
-	RECT r = { x0 + g, g, x0 + w - g, g + lh };
-	SetTextColor(memdc, cref(cfg.fg));
-	DrawTextW(memdc, title, -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-	r.top += lh; r.bottom = wh - g;
-	SetTextColor(memdc, cref(cfg.c[8]));
-	DrawTextW(memdc, note, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
-	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 }
 
 /* ---------- left column: project and usage limits ---------- */
@@ -596,6 +597,7 @@ static struct {
 	WCHAR dir[MAX_PATH];   /* the folder nterm was started in */
 	WCHAR repo[MAX_PATH];  /* repository (or folder) name */
 	WCHAR branch[256];
+	WCHAR gitdir[MAX_PATH], common[MAX_PATH]; /* this work tree's git dir, and the shared one */
 	Usage claude, codex;
 	int hclaude, hcodex;
 	long long claude_at;   /* when statusline-last.json was written, unix seconds */
@@ -686,10 +688,12 @@ static void load_repo(void)
 {
 	WCHAR d[MAX_PATH], gd[MAX_PATH];
 	wcscpy(d, side.dir);
-	side.branch[0] = 0;
+	side.branch[0] = side.gitdir[0] = side.common[0] = 0;
 	for (;;) {
 		if (find_gitdir(d, gd)) {
 			wcscpy(side.repo, basename_w(d));
+			wcscpy(side.gitdir, gd);
+			wcscpy(side.common, gd);
 			/* <main>\.git\worktrees\<name>: show the main repository's name */
 			WCHAR *wt = wcsstr(gd, L"\\.git\\worktrees\\");
 			if (wt) {
@@ -697,6 +701,8 @@ static void load_repo(void)
 				wcsncpy(m, gd, wt - gd);
 				m[wt - gd] = 0;
 				wcscpy(side.repo, basename_w(m));
+				_snwprintf(side.common, MAX_PATH, L"%ls\\.git", m);
+				side.common[MAX_PATH - 1] = 0;
 			}
 			if (gd[0]) {
 				WCHAR p[MAX_PATH];
@@ -892,39 +898,110 @@ static void drawleft(int w)
 
 static int divw(void) { return MulDiv(1, dpi, 96) ? MulDiv(1, dpi, 96) : 1; }
 
+/* ---------- right column ---------- */
+
+static const WCHAR *const rtabname[3] = { L"端末", L"AIメモ", L"グラフ" };
+
+static int visible(const Pane *p)
+{
+	if (!p) return 0;
+	if (p == mainp) return 1;
+	return rvis && ((p == rtermp && rtab == 0) || (p == graphp && rtab == 2));
+}
+
+/* the right column's x (after the divider) */
+static int rightx(void) { return mx + mw + divw(); }
+
+/* which tab is at (px, py), or -1 */
+static int tabat(int px, int py)
+{
+	int x0 = rightx(), w = ww - x0;
+	if (!rvis || py < 0 || py >= tbh || px < x0 || w <= 0) return -1;
+	return clampi((px - x0) * 3 / w, 0, 2);
+}
+
+static void drawtabs(int x0, int w)
+{
+	int acc = MulDiv(2, dpi, 96);
+	fillrect(x0, 0, w, tbh, cfg.bar);
+	SetTextAlign(memdc, TA_LEFT | TA_TOP);
+	for (int i = 0; i < 3; i++) {
+		int x = x0 + w * i / 3, tw = x0 + w * (i + 1) / 3 - x;
+		if (i == rtab) {
+			fillrect(x, 0, tw, tbh, cfg.bg);
+			fillrect(x, 0, tw, acc, cfg.cursor); /* accent line */
+		}
+		sidetext(rtabname[i], x, 0, tw, tbh, uifont, i == rtab ? cfg.fg : cfg.c[8], DT_CENTER);
+	}
+	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+}
+
+static void drawmemo(int x, int y, int w, int h)
+{
+	int g = MulDiv(12, dpi, 96), lh = MulDiv(18, dpi, 96);
+	fillrect(x, y, w, h, cfg.bg);
+	SetTextAlign(memdc, TA_LEFT | TA_TOP);
+	sidetext(L"AIの考えと使ったツールが、ここに流れる予定", x + g, y + g, w - 2 * g, lh, uifont, cfg.c[8], DT_LEFT);
+	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+}
+
+/* the parts of a pane that rows do not cover: top padding and below the last row */
+static void drawframe(Pane *p)
+{
+	int gb = p->y + pad + p->t->rows * ch;
+	fillrect(p->x, p->y, p->w, pad, cfg.bg);
+	if (gb < p->y + p->h) fillrect(p->x, gb, p->w, p->y + p->h - gb, cfg.bg);
+	term_dirty_all(p->t);
+	p->lastcy = -1;
+}
+
 static void drawsides(void)
 {
 	int d = divw(), rx = mx + mw;
 	uint32_t line = mix(cfg.c[8], cfg.bar, 45);
 	drawleft(mx - d);
-	drawside(rx + d, ww - rx - d, L"端末 ｜ AIメモ ｜ グラフ", L"右の3つのタブがここに入る");
 	if (mx > 0) fillrect(mx - d, 0, d, wh, line);
 	if (rx < ww) fillrect(rx, 0, d, wh, line);
-	/* rows below the grid inside the main column */
-	int gb = gy(T->rows);
-	if (gb < wh) fillrect(mx, gb, mw, wh - gb, cfg.bg);
+	drawframe(mainp);
+	int x0 = rightx(), w = ww - x0;
+	if (w <= 0) return;
+	if (!rvis) { fillrect(x0, 0, w, wh, cfg.bar); return; }
+	drawtabs(x0, w);
+	if (rtab == 1) drawmemo(x0, tbh, w, wh - tbh);
+	else drawframe(rtab == 0 ? rtermp : graphp);
 }
 
 static void settitle(void)
 {
 	WCHAR t[300];
-	if (T->title[0] && MultiByteToWideChar(CP_UTF8, 0, T->title, -1, t, 300)) SetWindowTextW(hwnd, t);
+	Term *m = mainp->t;
+	if (m->title[0] && MultiByteToWideChar(CP_UTF8, 0, m->title, -1, t, 300)) SetWindowTextW(hwnd, t);
 	else SetWindowTextW(hwnd, L"nterm");
+}
+
+static void renderpane(Pane *p)
+{
+	Term *t = p->t;
+	DP = p;
+	if (p->lastcy >= 0 && p->lastcy < t->rows) t->dirty[p->lastcy] = 1;
+	t->dirty[t->cy] = 1;
+	for (int y = 0; y < t->rows; y++) {
+		if (!t->dirty[y]) continue;
+		drawrow(y);
+		t->dirty[y] = 0;
+	}
+	drawcursor();
+	p->lastcy = t->cy;
 }
 
 static void render(void)
 {
 	if (!memdc || !mainp) return;
-	if (lastcy >= 0 && lastcy < T->rows) T->dirty[lastcy] = 1;
-	T->dirty[T->cy] = 1;
-	for (int y = 0; y < T->rows; y++) {
-		if (!T->dirty[y]) continue;
-		drawrow(y);
-		T->dirty[y] = 0;
-	}
-	drawcursor();
-	lastcy = T->cy;
-	if (T->title_changed) { T->title_changed = 0; settitle(); }
+	Pane *ps[3] = { mainp, rtermp, graphp };
+	for (int i = 0; i < 3; i++)
+		if (visible(ps[i])) renderpane(ps[i]);
+	DP = focusp;
+	if (mainp->t->title_changed) { mainp->t->title_changed = 0; settitle(); }
 	InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -978,24 +1055,46 @@ static void columns(void)
 	if (mw < 1) mw = 1;
 }
 
+static void graph_fill(int cols, int rows);
+
+/* place a pane and size its grid to the area */
+static void fitpane(Pane *p, int x, int y, int w, int h)
+{
+	p->x = x; p->y = y; p->w = w; p->h = h;
+	int cols = (w - 2 * pad) / cw, rows = (h - 2 * pad) / ch;
+	if (cols < 2) cols = 2;
+	if (rows < 1) rows = 1;
+	if (cols != p->t->cols || rows != p->t->rows) {
+		if (p == graphp) {
+			graph_fill(cols, rows); /* git log lines are cut, not wrapped: lay them out again */
+		} else {
+			term_resize(p->t, cols, rows);
+			if (p->pc) {
+				COORD sz = { (SHORT)cols, (SHORT)rows };
+				pResizePC(p->pc, sz);
+			}
+		}
+	}
+	term_dirty_all(p->t);
+	p->lastcy = -1;
+}
+
 /* recompute the grid from the window size (after a resize, font or layout change) */
 static void relayout(void)
 {
 	if (ww <= 0 || wh <= 0 || !mainp) return;
 	makebuffer();
 	columns();
-	int cols = (mw - 2 * pad) / cw, rows = (wh - 2 * pad) / ch;
-	if (cols < 2) cols = 2;
-	if (rows < 1) rows = 1;
-	if (cols != T->cols || rows != T->rows) {
-		term_resize(T, cols, rows);
-		if (mainp->pc) {
-			COORD sz = { (SHORT)cols, (SHORT)rows };
-			pResizePC(mainp->pc, sz);
-		}
+	int x0 = rightx(), rw = ww - x0;
+	tbh = MulDiv(30, dpi, 96);
+	rvis = rw >= 2 * pad + 8 * cw && wh >= tbh + 2 * pad + 2 * ch;
+	fitpane(mainp, mx, 0, mw, wh);
+	if (rvis) {
+		fitpane(rtermp, x0, tbh, rw, wh - tbh);
+		fitpane(graphp, x0, tbh, rw, wh - tbh);
+	} else if (focusp != mainp) {
+		focusp = mainp;
 	}
-	term_dirty_all(T);
-	lastcy = -1;
 	drawsides();
 	render();
 }
@@ -1048,57 +1147,257 @@ static void dumpscreen(Term *t)
 	fclose(f);
 }
 
-/* ---------- the main pane ---------- */
+/* ---------- panes ---------- */
 
-static int openpane(void)
+static Pane *newpane(void)
 {
-	Pane *tb = calloc(1, sizeof *tb);
-	if (!tb) return 0;
-	tb->id = nextid++;
-	InitializeCriticalSection(&tb->lock);
-	tb->t = term_new(cfg.cols, cfg.rows, cfg.scrollback, ttywrite, tb);
-	if (!tb->t) { DeleteCriticalSection(&tb->lock); free(tb); return 0; }
-	term_set_colors(tb->t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
-	term_set_selection_color(tb->t, cfg.sel);
-	mainp = tb; /* before spawn: relayout sizes the grid to the window */
+	Pane *p = calloc(1, sizeof *p);
+	if (!p) return NULL;
+	p->id = nextid++;
+	p->lastcy = -1;
+	InitializeCriticalSection(&p->lock);
+	p->t = term_new(cfg.cols, cfg.rows, cfg.scrollback, ttywrite, p);
+	if (!p->t) { DeleteCriticalSection(&p->lock); free(p); return NULL; }
+	term_set_colors(p->t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
+	term_set_selection_color(p->t, cfg.sel);
+	return p;
+}
+
+/* end the pane's process and close its handles */
+static void stoppane(Pane *p)
+{
+	if (!p->pty) return;
+	TerminateProcess(p->proc, 0);
+	if (p->pc) { pClosePC(p->pc); p->pc = NULL; }
+	HANDLE th[2] = { p->rth, p->wth };
+	WaitForMultipleObjects(2, th, TRUE, 3000);
+	CloseHandle(p->rth); CloseHandle(p->wth); CloseHandle(p->proc);
+	CloseHandle(p->pin); CloseHandle(p->pout);
+	p->pty = 0;
+}
+
+static void freepane(Pane *p)
+{
+	if (!p) return;
+	stoppane(p);
+	DeleteCriticalSection(&p->lock);
+	term_free(p->t);
+	free(p->buf);
+	free(p);
+}
+
+static void say(Pane *p, const char *msg)
+{
+	term_write(p->t, msg, strlen(msg));
+	schedule();
+}
+
+static void graph_refresh(void);
+
+static int openpanes(void)
+{
+	mainp = newpane();
+	rtermp = newpane();
+	graphp = newpane();
+	if (!mainp || !rtermp || !graphp) return 0;
+	focusp = DP = mainp;
 	RECT cr;
 	GetClientRect(hwnd, &cr);
 	ww = cr.right; wh = cr.bottom;
-	relayout();
-	if (!spawn(tb, startcmd)) {
-		mainp = NULL;
-		term_free(tb->t);
-		DeleteCriticalSection(&tb->lock);
-		free(tb);
-		return 0;
+	relayout(); /* before spawn: the grids take the window's size */
+	if (!spawn(mainp, startcmd)) return 0;
+	if (!spawn(rtermp, cfg.sideshell)) {
+		rtermp->dead = 1;
+		say(rtermp, "\033[90m[side_shell を起動できませんでした。nterm.ini を確かめてください]\033[0m\r\n");
 	}
 	settitle();
+	graph_refresh();
 	return 1;
 }
 
-static void closepane(void)
+static void closeall(void)
 {
-	Pane *tb = mainp;
-	if (!tb) return;
-	TerminateProcess(tb->proc, 0);
-	if (tb->pc) pClosePC(tb->pc);
-	HANDLE th[2] = { tb->rth, tb->wth };
-	WaitForMultipleObjects(2, th, TRUE, 3000);
-	CloseHandle(tb->rth); CloseHandle(tb->wth); CloseHandle(tb->proc);
-	CloseHandle(tb->pin); CloseHandle(tb->pout);
-	DeleteCriticalSection(&tb->lock);
-	term_free(tb->t);
-	free(tb->buf);
-	free(tb);
-	mainp = NULL;
+	freepane(rtermp); rtermp = NULL;
+	freepane(graphp); graphp = NULL;
+	freepane(mainp); mainp = NULL;
+	focusp = DP = selp = NULL;
 	DestroyWindow(hwnd);
+}
+
+static void setfocus(Pane *p)
+{
+	if (!p || p == focusp || (p != mainp && !visible(p))) return;
+	term_focus(focusp->t, 0);
+	focusp = p;
+	term_focus(p->t, 1);
+	resetblink();
+	schedule();
+}
+
+static void settab(int i)
+{
+	if (i == rtab) return;
+	rtab = i;
+	if (focusp == rtermp && i != 0) setfocus(mainp);
+	drawsides();
+	render();
+}
+
+/* ---------- the commit graph: git log, fed into a terminal without a process ---------- */
+
+static char *graphtext;
+static size_t graphlen;
+static int graph_busy;
+static unsigned long long graph_sig = 1; /* never a real signature, so the first check runs git */
+
+static DWORD WINAPI graph_thread(LPVOID arg)
+{
+	WCHAR *dir = arg;
+	SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+	HANDLE r, w;
+	char *buf = NULL;
+	size_t len = 0, cap = 0;
+	if (CreatePipe(&r, &w, &sa, 0)) {
+		SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+		STARTUPINFOW si;
+		PROCESS_INFORMATION pi;
+		ZeroMemory(&si, sizeof si);
+		si.cb = sizeof si;
+		si.dwFlags = STARTF_USESTDHANDLES;
+		si.hStdOutput = si.hStdError = w;
+		WCHAR cmd[] = L"git --no-pager log --graph --oneline --decorate --color=always -n 400";
+		BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, dir[0] ? dir : NULL, &si, &pi);
+		CloseHandle(w);
+		if (ok) {
+			char b[8192];
+			DWORD n;
+			while (ReadFile(r, b, sizeof b, &n, NULL) && n) {
+				if (len + n > 4u << 20) continue; /* keep reading so git can finish, but stop storing */
+				if (len + n + 1 > cap) {
+					char *nb = realloc(buf, cap = (len + n + 1) * 2);
+					if (!nb) break;
+					buf = nb;
+				}
+				memcpy(buf + len, b, n);
+				len += n;
+			}
+			WaitForSingleObject(pi.hProcess, 5000);
+			CloseHandle(pi.hProcess);
+			CloseHandle(pi.hThread);
+		} else {
+			static const char miss[] = "git が見つかりません（PATH を確かめてください）";
+			if ((buf = malloc(sizeof miss)) != NULL) { memcpy(buf, miss, sizeof miss); len = sizeof miss - 1; }
+		}
+		CloseHandle(r);
+	}
+	free(dir);
+	if (!PostMessageW(hwnd, WM_GRAPH, (WPARAM)len, (LPARAM)buf)) free(buf);
+	return 0;
+}
+
+/* write one line of git output, cut at `cols` cells. Escape sequences (colors) pass through;
+ * a wide character counts two cells. Without this the terminal would pile the overflow into
+ * the last cell, since autowrap is off */
+static void graph_line(Term *t, const char *s, size_t n, int cols)
+{
+	size_t i = 0;
+	int used = 0;
+	while (i < n) {
+		unsigned char c = (unsigned char)s[i];
+		if (c == 0x1b) { /* ESC [ ... final byte */
+			i++;
+			if (i < n && s[i] == '[') {
+				i++;
+				while (i < n && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7e)) i++;
+			}
+			if (i < n) i++;
+			continue;
+		}
+		uint32_t cp = c;
+		size_t len = 1;
+		if (c >= 0xf0) { cp = c & 7; len = 4; }
+		else if (c >= 0xe0) { cp = c & 15; len = 3; }
+		else if (c >= 0xc0) { cp = c & 31; len = 2; }
+		for (size_t k = 1; k < len && i + k < n; k++) cp = cp << 6 | ((unsigned char)s[i + k] & 63);
+		int w = cp < 0x20 ? 0 : term_wcwidth(cp);
+		if (w < 0) w = 0;
+		if (used + w > cols) break;
+		used += w;
+		i += len;
+	}
+	term_write(t, s, i < n ? i : n);
+	if (i < n) term_write(t, "\033[0m", 4); /* the cut may have dropped a color reset */
+}
+
+/* rebuild the graph terminal from the last git output, newest commits at the top */
+static void graph_fill(int cols, int rows)
+{
+	Term *t = term_new(cols, rows, 4000, ttywrite, graphp);
+	if (!t) return;
+	term_set_colors(t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
+	term_set_selection_color(t, cfg.sel);
+	term_write(t, "\033[?7l\033[?25l", 11); /* cut long lines; no cursor */
+	if (graphtext && graphlen) {
+		const char *s = graphtext, *e = s + graphlen;
+		while (s < e) {
+			const char *nl = memchr(s, '\n', (size_t)(e - s));
+			size_t k = nl ? (size_t)(nl - s) : (size_t)(e - s);
+			if (k && s[k - 1] == '\r') k--;
+			graph_line(t, s, k, cols);
+			if (!nl || nl + 1 >= e) break;
+			term_write(t, "\r\n", 2);
+			s = nl + 1;
+		}
+	} else {
+		const char *m = graph_busy ? "\033[90m読み込み中…\033[0m" : "\033[90m(git log の出力がありません)\033[0m";
+		term_write(t, m, strlen(m));
+	}
+	term_scroll_view(t, t->sb_len);
+	if (selp == graphp) { selp = NULL; selecting = 0; }
+	term_free(graphp->t);
+	graphp->t = t;
+	term_dirty_all(t);
+	graphp->lastcy = -1;
+}
+
+static unsigned long long ftime_of(const WCHAR *dir, const WCHAR *name)
+{
+	WCHAR p[MAX_PATH];
+	WIN32_FILE_ATTRIBUTE_DATA a;
+	if (!dir[0]) return 0;
+	_snwprintf(p, MAX_PATH, L"%ls\\%ls", dir, name);
+	p[MAX_PATH - 1] = 0;
+	if (!GetFileAttributesExW(p, GetFileExInfoStandard, &a)) return 0;
+	return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+}
+
+/* changes when a commit, checkout, branch or fetch touches the repository */
+static unsigned long long graph_signature(void)
+{
+	return ftime_of(side.gitdir, L"HEAD") + ftime_of(side.gitdir, L"logs\\HEAD") * 3 +
+	       ftime_of(side.common, L"packed-refs") * 5 + ftime_of(side.common, L"refs\\heads") * 7 +
+	       ftime_of(side.common, L"refs\\remotes") * 11 + ftime_of(side.common, L"refs\\tags") * 13;
+}
+
+static void graph_refresh(void)
+{
+	if (graph_busy || !graphp) return;
+	unsigned long long sig = graph_signature();
+	if (sig == graph_sig) return;
+	graph_sig = sig;
+	WCHAR *dir = _wcsdup(side.dir);
+	if (!dir) return;
+	graph_busy = 1;
+	HANDLE th = CreateThread(NULL, 0, graph_thread, dir, 0, NULL);
+	if (th) CloseHandle(th);
+	else { graph_busy = 0; free(dir); }
 }
 
 /* ---------- clipboard ---------- */
 
-static void copy_sel(void)
+static void copy_sel(Term *t)
 {
-	char *s = term_sel_text(T);
+	char *s = term_sel_text(t);
 	if (!s) return;
 	int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
 	HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * 2 * sizeof(WCHAR));
@@ -1145,12 +1444,12 @@ static void paste_clip(void)
 }
 
 /* Ctrl+click: open the http(s) URL under the mouse */
-static void open_url(int x, int y)
+static void open_url(Term *t, int x, int y)
 {
 	static char line[1024];
 	static int pos[1024];
 	int n, k = 0;
-	const Cell *l = term_line(T, y, &n);
+	const Cell *l = term_line(t, y, &n);
 	for (int i = 0; i < n && k < 1023; i++) {
 		if (l[i].attr & A_WDUMMY) continue;
 		uint32_t c = l[i].cp;
@@ -1190,9 +1489,17 @@ static int keydown(WPARAM vk)
 	if (vk == VK_F4 && mods == TM_ALT) return 0; /* let Alt+F4 close the window */
 	if (mods == (TM_CTRL | TM_SHIFT)) {
 		switch (vk) {
-		case 'C': copy_sel(); return 1;
+		case 'C': copy_sel(selp ? selp->t : T); return 1;
 		case 'V': paste_clip(); return 1;
+		case VK_RIGHT: /* to the right terminal */
+			if (rvis) { settab(0); setfocus(rtermp); }
+			return 1;
+		case VK_LEFT: setfocus(mainp); return 1;
 		}
+	}
+	if (focusp->dead) { /* the right terminal's shell has exited: Enter starts it again */
+		if (vk == VK_RETURN && spawn(focusp, cfg.sideshell)) say(focusp, "\r\n");
+		return 1;
 	}
 	if (mods == TM_CTRL) {
 		switch (vk) {
@@ -1248,6 +1555,17 @@ static void charin(WCHAR c, int alt)
 	sendstr(b, n);
 }
 
+/* the visible pane under (px, py) */
+static Pane *paneat(int px, int py)
+{
+	Pane *ps[3] = { mainp, rtermp, graphp };
+	for (int i = 0; i < 3; i++) {
+		Pane *p = ps[i];
+		if (visible(p) && px >= p->x && px < p->x + p->w && py >= p->y && py < p->y + p->h) return p;
+	}
+	return NULL;
+}
+
 /* which divider is under px: 1 left, 2 right, 0 none */
 static int ondivider(int px)
 {
@@ -1267,8 +1585,6 @@ static void dragdivider(int px)
 	relayout();
 }
 
-static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-
 static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 {
 	int px = (short)LOWORD(lp), py = (short)HIWORD(lp);
@@ -1278,11 +1594,19 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 		return;
 	}
 	if (msg == WM_LBUTTONDOWN && !selecting && (dragging = ondivider(px))) { SetCapture(hwnd); return; }
-	int inmain = px >= mx && px < mx + mw;
-	if (!inmain && !selecting) return; /* the side columns have no input yet */
-	int x = clampi((px - mx - pad) / cw, 0, T->cols - 1), y = clampi((py - pad) / ch, 0, T->rows - 1);
-	if (px < mx + pad) x = 0;
-	if (py < pad) y = 0;
+	int ti = tabat(px, py);
+	if (ti >= 0 && !selecting) {
+		if (msg == WM_LBUTTONDOWN) { settab(ti); if (ti == 0) setfocus(rtermp); }
+		return;
+	}
+	Pane *p = selecting ? selp : paneat(px, py);
+	if (!p) return;
+	Term *t = p->t;
+	/* a click moves the keyboard to a terminal; the graph only takes selections */
+	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && p != graphp) setfocus(p);
+	int x = clampi((px - p->x - pad) / cw, 0, t->cols - 1), y = clampi((py - p->y - pad) / ch, 0, t->rows - 1);
+	if (px < p->x + pad) x = 0;
+	if (py < p->y + pad) y = 0;
 	int mods = (wp & MK_SHIFT ? TM_SHIFT : 0) | (wp & MK_CONTROL ? TM_CTRL : 0) |
 	           (GetKeyState(VK_MENU) < 0 ? TM_ALT : 0);
 	int b = -1, press = 0;
@@ -1295,27 +1619,28 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 	case WM_RBUTTONDOWN: b = 2; press = 1; break;
 	case WM_RBUTTONUP:   b = 2; break;
 	case WM_MOUSEMOVE:
-		if (selecting) { if (nclicks == 1) { term_sel_extend(T, x, y); schedule(); } return; }
+		if (selecting) { if (nclicks == 1) { term_sel_extend(t, x, y); schedule(); } return; }
 		b = wp & MK_LBUTTON ? 0 : wp & MK_MBUTTON ? 1 : wp & MK_RBUTTON ? 2 : 3;
-		term_mouse(T, ME_MOTION, b, x, y, mods);
+		term_mouse(t, ME_MOTION, b, x, y, mods);
 		return;
 	}
 	if (press) SetCapture(hwnd); else ReleaseCapture();
-	if (b == 0 && press && mods == TM_CTRL) { open_url(x, y); return; }
-	if (term_mouse(T, press ? ME_PRESS : ME_RELEASE, b, x, y, mods)) return;
+	if (b == 0 && press && mods == TM_CTRL) { open_url(t, x, y); return; }
+	if (term_mouse(t, press ? ME_PRESS : ME_RELEASE, b, x, y, mods)) return;
 
 	if (b == 0 && press) {
-		DWORD t = GetMessageTime();
-		nclicks = (t - lastclick < GetDoubleClickTime()) ? nclicks % 3 + 1 : 1;
-		lastclick = t;
-		if (nclicks == 1) term_sel_start(T, x, y);
-		else if (nclicks == 2) term_sel_word(T, x, y);
-		else term_sel_line(T, y);
+		DWORD now = GetMessageTime();
+		nclicks = (now - lastclick < GetDoubleClickTime()) ? nclicks % 3 + 1 : 1;
+		lastclick = now;
+		selp = p;
+		if (nclicks == 1) term_sel_start(t, x, y);
+		else if (nclicks == 2) term_sel_word(t, x, y);
+		else term_sel_line(t, y);
 		selecting = 1;
 	} else if (b == 0 && !press && selecting) {
 		selecting = 0;
-		if (nclicks == 1 && T->sx == T->ex && T->sy == T->ey) term_sel_clear(T);
-		else copy_sel(); /* copy on select */
+		if (nclicks == 1 && t->sx == t->ex && t->sy == t->ey) term_sel_clear(t);
+		else copy_sel(t); /* copy on select */
 	} else if ((b == 1 || b == 2) && press) {
 		paste_clip();
 	}
@@ -1327,6 +1652,7 @@ static void ime_position(void)
 	HIMC imc = ImmGetContext(hwnd);
 	if (!imc) return;
 	COMPOSITIONFORM cf;
+	DP = focusp; /* gx / gy measure from the focused pane */
 	cf.dwStyle = CFS_POINT;
 	cf.ptCurrentPos.x = gx(T->cx);
 	cf.ptCurrentPos.y = gy(T->cy);
@@ -1350,7 +1676,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		else if (wp == TIMER_SIDE && mainp) {
 			load_side();
 			drawsides();
-			InvalidateRect(h, NULL, FALSE);
+			render();
+		} else if (wp == TIMER_GRAPH && mainp) {
+			graph_refresh();
 		} else if (wp == TIMER_BLINK && mainp) {
 			blink_on = !blink_on;
 			T->dirty[T->cy] = 1;
@@ -1359,15 +1687,27 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_CHILDEXIT: {
 		Pane *tb = findpane((int)wp);
-		if (!tb) return 0;
+		if (!tb || !tb->pty) return 0;
 		/* closing the pseudo console flushes its last output; let the reader drain it */
 		if (tb->pc) { pClosePC(tb->pc); tb->pc = NULL; }
 		WaitForSingleObject(tb->rth, 3000);
 		drain(tb);
-		dumpscreen(tb->t);
-		closepane();
+		if (tb == mainp) { dumpscreen(tb->t); closeall(); return 0; }
+		stoppane(tb); /* the right terminal: keep the pane, offer a restart */
+		tb->dead = 1;
+		say(tb, "\r\n\033[90m[終了しました。Enter で開き直します]\033[0m\r\n");
 		return 0;
 	}
+	case WM_GRAPH:
+		free(graphtext);
+		graphtext = (char *)lp;
+		graphlen = graphtext ? (size_t)wp : 0;
+		graph_busy = 0;
+		if (graphp) {
+			graph_fill(graphp->t->cols, graphp->t->rows);
+			schedule();
+		}
+		return 0;
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
 		HDC dc = BeginPaint(h, &ps);
@@ -1408,11 +1748,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		int up = GET_WHEEL_DELTA_WPARAM(wp) > 0, ks = GET_KEYSTATE_WPARAM(wp);
 		if ((ks & MK_CONTROL) && (ks & MK_SHIFT)) { setopacity(opacity + (up ? 5 : -5)); return 0; }
 		if (ks & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
-		if (p.x < mx || p.x >= mx + mw) return 0; /* the side columns do not scroll yet */
-		int x = clampi((p.x - mx - pad) / cw, 0, T->cols - 1), y = clampi((p.y - pad) / ch, 0, T->rows - 1);
-		if (term_mouse(T, ME_PRESS, up ? 64 : 65, x, y, ks & MK_SHIFT ? TM_SHIFT : 0)) return 0;
-		if (T->alt) { for (int i = 0; i < 3; i++) term_key(T, up ? TK_UP : TK_DOWN, 0); }
-		else { term_scroll_view(T, up ? 3 : -3); schedule(); }
+		Pane *pp = paneat(p.x, p.y);
+		if (!pp) return 0;
+		Term *t = pp->t;
+		int x = clampi((p.x - pp->x - pad) / cw, 0, t->cols - 1), y = clampi((p.y - pp->y - pad) / ch, 0, t->rows - 1);
+		if (term_mouse(t, ME_PRESS, up ? 64 : 65, x, y, ks & MK_SHIFT ? TM_SHIFT : 0)) return 0;
+		if (t->alt) { for (int i = 0; i < 3; i++) term_key(t, up ? TK_UP : TK_DOWN, 0); }
+		else { term_scroll_view(t, up ? 3 : -3); schedule(); }
 		return 0;
 	}
 	case WM_SETCURSOR:
@@ -1420,7 +1762,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			POINT p;
 			GetCursorPos(&p);
 			ScreenToClient(h, &p);
-			LPCWSTR c = (dragging || ondivider(p.x)) ? IDC_SIZEWE : (p.x >= mx && p.x < mx + mw) ? IDC_IBEAM : IDC_ARROW;
+			LPCWSTR c = (dragging || ondivider(p.x)) ? IDC_SIZEWE : tabat(p.x, p.y) >= 0 ? IDC_HAND
+			            : paneat(p.x, p.y) ? IDC_IBEAM : IDC_ARROW;
 			SetCursor(LoadCursorW(NULL, c));
 			return TRUE;
 		}
@@ -1431,7 +1774,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_CLOSE:
 		if (!mainp) { DestroyWindow(h); return 0; }
-		closepane(); /* destroys the window */
+		closeall(); /* destroys the window */
 		return 0;
 	case WM_DESTROY:
 		PostQuitMessage(0);
@@ -1550,7 +1893,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	GetCurrentDirectoryW(MAX_PATH, side.dir);
 	load_side();
 	SetTimer(hwnd, TIMER_SIDE, 30000, NULL);
-	if (!openpane()) { /* the window exists now, so pty messages have somewhere to go */
+	SetTimer(hwnd, TIMER_GRAPH, 2000, NULL);
+	if (!openpanes()) { /* the window exists now, so pty messages have somewhere to go */
 		WCHAR msg[MAX_PATH + 64];
 		_snwprintf(msg, MAX_PATH + 64, L"cannot start: %ls", startcmd);
 		msg[MAX_PATH + 63] = 0;
