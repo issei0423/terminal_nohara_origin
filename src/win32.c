@@ -42,10 +42,13 @@ typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
 typedef HRESULT (WINAPI *ResizePC_t)(PCON, COORD);
 typedef void (WINAPI *ClosePC_t)(PCON);
 typedef HRESULT (WINAPI *DwmSetAttr_t)(HWND, DWORD, LPCVOID, DWORD);
+typedef struct { int l, r, t, b; } Margins;
+typedef HRESULT (WINAPI *DwmExtend_t)(HWND, const Margins *);
 static CreatePC_t pCreatePC;
 static ResizePC_t pResizePC;
 static ClosePC_t pClosePC;
 static DwmSetAttr_t pDwmSet;
+static DwmExtend_t pDwmExtend;
 
 /* ---------- settings (nterm.ini) ---------- */
 
@@ -70,8 +73,48 @@ static struct {
 	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
 	int left, right; /* side column widths, per mille of the window */
 	unsigned c[16], fg, bg, cursor, sel, bar;
+	WCHAR image[MAX_PATH];            /* a picture drawn faintly behind the main terminal */
+	int img_alpha, img_size, img_pos; /* percent; percent of the column; 0 center, 1-4 corners */
+	int glass, glass_alpha;           /* 0 none, 2 mica, 3 acrylic (DWM backdrop); background opacity */
 } cfg;
-static WCHAR inipath[MAX_PATH];
+static WCHAR inipath[MAX_PATH], userini[MAX_PATH]; /* userini: %APPDATA%\nterm\nterm.ini, read over inipath */
+
+/* a setting: your own ini wins over the one next to the exe */
+static void ini_str(const WCHAR *sec, const WCHAR *key, const WCHAR *def, WCHAR *out, DWORD n)
+{
+	WCHAR base[MAX_PATH];
+	GetPrivateProfileStringW(sec, key, def, base, MAX_PATH, inipath);
+	if (userini[0]) {
+		GetPrivateProfileStringW(sec, key, base, out, n, userini);
+	} else {
+		wcsncpy(out, base, n - 1);
+		out[n - 1] = 0;
+	}
+}
+
+static int ini_int(const WCHAR *key, int def)
+{
+	int v = (int)GetPrivateProfileIntW(L"nterm", key, def, inipath);
+	return userini[0] ? (int)GetPrivateProfileIntW(L"nterm", key, v, userini) : v;
+}
+
+/* a file setting: env vars expanded; a relative path is next to the ini it came from */
+static void ini_file(const WCHAR *key, WCHAR *out)
+{
+	WCHAR v[MAX_PATH] = L"", e[MAX_PATH] = L"";
+	const WCHAR *from = inipath;
+	if (userini[0] && GetPrivateProfileStringW(L"nterm", key, L"", v, MAX_PATH, userini)) from = userini;
+	else GetPrivateProfileStringW(L"nterm", key, L"", v, MAX_PATH, inipath);
+	out[0] = 0;
+	DWORD n = v[0] ? ExpandEnvironmentStringsW(v, e, MAX_PATH) : 0;
+	if (!n || n > MAX_PATH) return;
+	if (e[0] == L'\\' || e[0] == L'/' || (e[0] && e[1] == L':')) { wcscpy(out, e); return; }
+	const WCHAR *sl = wcsrchr(from, L'\\');
+	size_t k = sl ? (size_t)(sl - from) + 1 : 0;
+	if (k + wcslen(e) >= MAX_PATH) return;
+	wcsncpy(out, from, k);
+	wcscpy(out + k, e);
+}
 
 static int parse_color(const WCHAR *s, unsigned *out)
 {
@@ -113,17 +156,21 @@ static void load_settings(void)
 {
 	WCHAR v[256];
 
-	/* nterm.ini next to the exe, otherwise %APPDATA%\nterm\nterm.ini */
+	/* nterm.ini next to the exe, then %APPDATA%\nterm\nterm.ini over it (your own settings) */
 	GetModuleFileNameW(NULL, inipath, MAX_PATH);
 	WCHAR *slash = wcsrchr(inipath, L'\\');
 	if (slash) wcscpy(slash + 1, L"nterm.ini");
+	DWORD an = GetEnvironmentVariableW(L"APPDATA", userini, MAX_PATH - 20);
+	if (an && an < MAX_PATH - 20) wcscat(userini, L"\\nterm\\nterm.ini");
+	else userini[0] = 0;
+	if (userini[0] && GetFileAttributesW(userini) == INVALID_FILE_ATTRIBUTES) userini[0] = 0;
 	if (GetFileAttributesW(inipath) == INVALID_FILE_ATTRIBUTES) {
-		DWORD n = GetEnvironmentVariableW(L"APPDATA", inipath, MAX_PATH - 20);
-		if (n && n < MAX_PATH - 20) wcscat(inipath, L"\\nterm\\nterm.ini");
+		if (userini[0]) wcscpy(inipath, userini);
 		else inipath[0] = 0;
+		userini[0] = 0;
 	}
-#define INI_STR(key, def, out, n) GetPrivateProfileStringW(L"nterm", key, def, out, n, inipath)
-#define INI_INT(key, def) (int)GetPrivateProfileIntW(L"nterm", key, def, inipath)
+#define INI_STR(key, def, out, n) ini_str(L"nterm", key, def, out, n)
+#define INI_INT(key, def) ini_int(key, def)
 
 	static const WCHAR *const fonts[] = { L"Cascadia Mono", L"Consolas", L"MS Gothic", NULL };
 	static const WCHAR *const jpfonts[] = { L"BIZ UDGothic", L"Yu Gothic", L"Meiryo", L"MS Gothic", NULL };
@@ -148,6 +195,22 @@ static void load_settings(void)
 	if (cfg.pad < 0 || cfg.pad > 100) cfg.pad = 8;
 	if (cfg.linespace < 0 || cfg.linespace > 20) cfg.linespace = 2;
 
+	/* a picture behind the main terminal, and a see-through background */
+	static const WCHAR *const places[] = { L"center", L"top-left", L"top-right", L"bottom-left", L"bottom-right" };
+	ini_file(L"background_image", cfg.image);
+	cfg.img_alpha = INI_INT(L"background_image_opacity", 12);
+	cfg.img_size = INI_INT(L"background_image_size", 45);
+	if (cfg.img_alpha < 1 || cfg.img_alpha > 100) cfg.img_alpha = 12;
+	if (cfg.img_size < 5 || cfg.img_size > 100) cfg.img_size = 45;
+	INI_STR(L"background_image_position", L"bottom-right", v, 256);
+	cfg.img_pos = 4;
+	for (int i = 0; i < 5; i++)
+		if (!_wcsicmp(v, places[i])) cfg.img_pos = i;
+	INI_STR(L"glass", L"none", v, 256);
+	cfg.glass = !_wcsicmp(v, L"acrylic") ? 3 : !_wcsicmp(v, L"mica") ? 2 : 0;
+	cfg.glass_alpha = INI_INT(L"glass_opacity", 75);
+	if (cfg.glass_alpha < 0 || cfg.glass_alpha > 100) cfg.glass_alpha = 75;
+
 	/* layout=left:main:right, e.g. 2:6:2 */
 	int la = 2, lb = 6, lc = 2;
 	INI_STR(L"layout", L"2:6:2", v, 256);
@@ -166,12 +229,12 @@ static void load_settings(void)
 	static const WCHAR *const names[] = { L"foreground", L"background", L"cursor", L"selection", L"tabbar" };
 	unsigned *slots[] = { &cfg.fg, &cfg.bg, &cfg.cursor, &cfg.sel, &cfg.bar };
 	for (int i = 0; i < 5; i++)
-		if (GetPrivateProfileStringW(L"colors", names[i], L"", v, 256, inipath)) parse_color(v, slots[i]);
+		{ ini_str(L"colors", names[i], L"", v, 256); if (v[0]) parse_color(v, slots[i]); }
 	for (int i = 0; i < 16; i++) {
 		WCHAR key[16];
 		_snwprintf(key, 16, L"color%d", i);
 		key[15] = 0;
-		if (GetPrivateProfileStringW(L"colors", key, L"", v, 256, inipath)) parse_color(v, &cfg.c[i]);
+		{ ini_str(L"colors", key, L"", v, 256); if (v[0]) parse_color(v, &cfg.c[i]); }
 	}
 #undef INI_STR
 #undef INI_INT
@@ -233,6 +296,174 @@ static void fillrect(int x, int y, int w, int h, uint32_t rgb)
 	RECT r = { x, y, x + w, y + h };
 	SetDCBrushColor(memdc, cref(rgb));
 	FillRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+/* ---------- background picture and glass ---------- */
+
+static uint32_t *pix;                         /* memdc's pixels, 0xXXRRGGBB, top-down */
+static HDC bgdc;                              /* the default background with the picture in it */
+static HBITMAP bgbmp;
+static uint32_t *bgpix;
+static HDC outdc;                             /* glass: memdc's pixels with alpha, sent to the window */
+static HBITMAP outbmp;
+static uint32_t *outpix;
+
+static HBITMAP mkdib(int w, int h, uint32_t **bits)
+{
+	BITMAPINFO bi;
+	void *p = NULL;
+	ZeroMemory(&bi, sizeof bi);
+	bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+	bi.bmiHeader.biWidth = w > 0 ? w : 1;
+	bi.bmiHeader.biHeight = -(h > 0 ? h : 1); /* top-down */
+	bi.bmiHeader.biPlanes = 1;
+	bi.bmiHeader.biBitCount = 32;
+	bi.bmiHeader.biCompression = BI_RGB;
+	HBITMAP b = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &p, NULL, 0);
+	*bits = b ? p : NULL;
+	return b;
+}
+
+/* GDI+ flat API, loaded at run time (PNG / JPEG decoding and smooth scaling) */
+typedef struct { UINT32 version; void *debug; BOOL nothread, nocodecs; } GpStartup;
+typedef int (WINAPI *GpStartup_t)(ULONG_PTR *, const GpStartup *, void *);
+typedef int (WINAPI *GpFromFile_t)(const WCHAR *, void **);
+typedef int (WINAPI *GpSize_t)(void *, UINT *);
+typedef int (WINAPI *GpFromScan0_t)(INT, INT, INT, INT, BYTE *, void **);
+typedef int (WINAPI *GpContext_t)(void *, void **);
+typedef int (WINAPI *GpInterp_t)(void *, int);
+typedef int (WINAPI *GpDraw_t)(void *, void *, INT, INT, INT, INT);
+typedef int (WINAPI *GpFree_t)(void *);
+static struct {
+	void *img;
+	UINT w, h;
+	GpFromScan0_t fromscan0;
+	GpContext_t context;
+	GpInterp_t interp;
+	GpDraw_t draw;
+	GpFree_t freegfx, freeimg;
+} gp;
+
+static void load_picture(void)
+{
+	ULONG_PTR token;
+	GpStartup in = { 1, NULL, FALSE, FALSE };
+	if (!cfg.image[0]) return;
+	HMODULE m = LoadLibraryW(L"gdiplus.dll");
+	if (!m) return;
+	GpStartup_t start = (GpStartup_t)(void *)GetProcAddress(m, "GdiplusStartup");
+	GpFromFile_t fromfile = (GpFromFile_t)(void *)GetProcAddress(m, "GdipLoadImageFromFile");
+	GpSize_t width = (GpSize_t)(void *)GetProcAddress(m, "GdipGetImageWidth");
+	GpSize_t height = (GpSize_t)(void *)GetProcAddress(m, "GdipGetImageHeight");
+	gp.fromscan0 = (GpFromScan0_t)(void *)GetProcAddress(m, "GdipCreateBitmapFromScan0");
+	gp.context = (GpContext_t)(void *)GetProcAddress(m, "GdipGetImageGraphicsContext");
+	gp.interp = (GpInterp_t)(void *)GetProcAddress(m, "GdipSetInterpolationMode");
+	gp.draw = (GpDraw_t)(void *)GetProcAddress(m, "GdipDrawImageRectI");
+	gp.freegfx = (GpFree_t)(void *)GetProcAddress(m, "GdipDeleteGraphics");
+	gp.freeimg = (GpFree_t)(void *)GetProcAddress(m, "GdipDisposeImage");
+	if (!start || !fromfile || !width || !height || !gp.fromscan0 || !gp.context || !gp.interp || !gp.draw ||
+	    !gp.freegfx || !gp.freeimg || start(&token, &in, NULL) != 0)
+		return;
+	if (fromfile(cfg.image, &gp.img) != 0) { gp.img = NULL; return; }
+	if (width(gp.img, &gp.w) != 0 || height(gp.img, &gp.h) != 0 || !gp.w || !gp.h) {
+		gp.freeimg(gp.img);
+		gp.img = NULL;
+	}
+}
+
+/* the background layer: cfg.bg everywhere, the picture faintly in a corner of the main column */
+static void build_bg(int mx0, int mw0)
+{
+	if (!gp.img || ww <= 0 || wh <= 0) return;
+	if (!bgdc) bgdc = CreateCompatibleDC(NULL);
+	HBITMAP nb = mkdib(ww, wh, &bgpix);
+	if (!nb || !bgdc) { if (nb) DeleteObject(nb); bgpix = NULL; return; }
+	SelectObject(bgdc, nb);
+	if (bgbmp) DeleteObject(bgbmp);
+	bgbmp = nb;
+	for (long long i = 0, n = (long long)ww * wh; i < n; i++) bgpix[i] = cfg.bg;
+
+	int side = (mw0 < wh ? mw0 : wh) * cfg.img_size / 100, m = pad * 3;
+	int dw = gp.w >= gp.h ? side : (int)((long long)side * gp.w / gp.h);
+	int dh = gp.w >= gp.h ? (int)((long long)side * gp.h / gp.w) : side;
+	if (dw < 8 || dh < 8) return;
+	int x = cfg.img_pos == 1 || cfg.img_pos == 3 ? mx0 + m : cfg.img_pos == 0 ? mx0 + (mw0 - dw) / 2 : mx0 + mw0 - dw - m;
+	int y = cfg.img_pos == 1 || cfg.img_pos == 2 ? m : cfg.img_pos == 0 ? (wh - dh) / 2 : wh - dh - m;
+
+	/* scale it smoothly into premultiplied ARGB, then lay it over the background */
+	uint32_t *src = calloc((size_t)dw * dh, 4);
+	void *bmp = NULL, *g = NULL;
+	if (!src) return;
+	if (gp.fromscan0(dw, dh, dw * 4, 0xE200B /* PixelFormat32bppPARGB */, (BYTE *)src, &bmp) == 0) {
+		if (gp.context(bmp, &g) == 0) {
+			gp.interp(g, 7); /* high quality bicubic */
+			gp.draw(g, gp.img, 0, 0, dw, dh);
+			gp.freegfx(g);
+		}
+		gp.freeimg(bmp);
+	}
+	int k = cfg.img_alpha * 255 / 100;
+	for (int j = 0; j < dh; j++) {
+		if (y + j < 0 || y + j >= wh) continue;
+		for (int i = 0; i < dw; i++) {
+			if (x + i < 0 || x + i >= ww) continue;
+			uint32_t s = src[(size_t)j * dw + i], *d = &bgpix[(size_t)(y + j) * ww + x + i];
+			int a = (int)(s >> 24) * k / 255, out = 0;
+			if (!a) continue;
+			for (int sh = 0; sh <= 16; sh += 8) {
+				int dc = (int)(*d >> sh & 255), sc = (int)(s >> sh & 255) * k / 255;
+				out |= (sc + dc * (255 - a) / 255) << sh;
+			}
+			*d = (uint32_t)out;
+		}
+	}
+	free(src);
+}
+
+/* paint the default background (the picture shows through it) */
+static void fillbg(int x, int y, int w, int h)
+{
+	if (bgpix) BitBlt(memdc, x, y, w, h, bgdc, x, y, SRCCOPY);
+	else fillrect(x, y, w, h, cfg.bg);
+}
+
+/* glass: Windows 11 draws a blurred backdrop behind the window; background pixels let it through */
+static void setup_glass(void)
+{
+	Margins all = { -1, -1, -1, -1 }, none = { 0, 0, 0, 0 };
+	int type = cfg.glass;
+	if (!cfg.glass) return;
+	if (!pDwmSet || !pDwmExtend || pDwmExtend(hwnd, &all) != S_OK ||
+	    pDwmSet(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &type, sizeof type) != S_OK) {
+		if (pDwmExtend) pDwmExtend(hwnd, &none);
+		cfg.glass = 0; /* Windows 10: no backdrop, so stay opaque */
+	}
+}
+
+/* copy a part of memdc to the window; with glass, background pixels get alpha */
+static void present(HDC dc, int x0, int y0, int x1, int y1)
+{
+	if (!cfg.glass || !pix || !outpix) {
+		BitBlt(dc, x0, y0, x1 - x0, y1 - y0, memdc, x0, y0, SRCCOPY);
+		return;
+	}
+	unsigned ab = (unsigned)cfg.glass_alpha * 255 / 100, as = ab + (255 - ab) / 4; /* the side columns a bit denser */
+	uint32_t bg = cfg.bg & 0xffffff, bar = cfg.bar & 0xffffff;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > ww) x1 = ww;
+	if (y1 > wh) y1 = wh;
+	for (int y = y0; y < y1; y++) {
+		const uint32_t *s = pix + (size_t)y * ww, *b = bgpix ? bgpix + (size_t)y * ww : NULL;
+		uint32_t *d = outpix + (size_t)y * ww;
+		for (int x = x0; x < x1; x++) {
+			uint32_t c = s[x] & 0xffffff;
+			unsigned a = c == bg || (b && c == b[x]) ? ab : c == bar ? as : 255;
+			if (a == 255) { d[x] = c | 0xff000000u; continue; }
+			d[x] = a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255;
+		}
+	}
+	BitBlt(dc, x0, y0, x1 - x0, y1 - y0, outdc, x0, y0, SRCCOPY);
 }
 
 static Pane *findpane(int id)
@@ -525,12 +756,13 @@ static void drawrow(int y)
 		term_cell_colors(DP->t, x < n ? &l[x] : &blankc, x, y, &fgs[x], &bgs[x]);
 
 	/* the pane's padding takes the default background */
-	fillrect(DP->x, py, pad, ch, cfg.bg);
-	fillrect(gx(cols), py, DP->x + DP->w - gx(cols), ch, cfg.bg);
+	fillbg(DP->x, py, pad, ch);
+	fillbg(gx(cols), py, DP->x + DP->w - gx(cols), ch);
 	for (int x = 0; x < cols;) {
 		int e = x + 1;
 		while (e < cols && bgs[e] == bgs[x]) e++;
-		fillrect(gx(x), py, (e - x) * cw, ch, bgs[x]);
+		if (bgs[x] == cfg.bg) fillbg(gx(x), py, (e - x) * cw, ch);
+		else fillrect(gx(x), py, (e - x) * cw, ch, bgs[x]);
 		x = e;
 	}
 
@@ -989,8 +1221,8 @@ static void drawmemo(int x, int y, int w, int h)
 static void drawframe(Pane *p)
 {
 	int gb = p->y + pad + p->t->rows * ch;
-	fillrect(p->x, p->y, p->w, pad, cfg.bg);
-	if (gb < p->y + p->h) fillrect(p->x, gb, p->w, p->y + p->h - gb, cfg.bg);
+	fillbg(p->x, p->y, p->w, pad);
+	if (gb < p->y + p->h) fillbg(p->x, gb, p->w, p->y + p->h - gb);
 	term_dirty_all(p->t);
 	p->lastcy = -1;
 }
@@ -1058,12 +1290,21 @@ static void makebuffer(void)
 		SetBkMode(memdc, TRANSPARENT);
 		SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 	}
-	HBITMAP nb = CreateCompatibleBitmap(dc, ww > 0 ? ww : 1, wh > 0 ? wh : 1);
+	HBITMAP nb = mkdib(ww, wh, &pix);
 	ReleaseDC(hwnd, dc);
+	if (!nb) fatal(L"out of memory");
 	SelectObject(memdc, nb);
 	if (membmp) DeleteObject(membmp);
 	membmp = nb;
 	fillrect(0, 0, ww, wh, cfg.bg);
+	if (cfg.glass) { /* the window gets memdc's pixels through this one, with alpha */
+		if (!outdc) outdc = CreateCompatibleDC(NULL);
+		HBITMAP ob = mkdib(ww, wh, &outpix);
+		if (!ob || !outdc) { if (ob) DeleteObject(ob); outpix = NULL; return; }
+		SelectObject(outdc, ob);
+		if (outbmp) DeleteObject(outbmp);
+		outbmp = ob;
+	}
 }
 
 static void style_titlebar(void)
@@ -1073,7 +1314,7 @@ static void style_titlebar(void)
 	BOOL dark = ((bg >> 16 & 255) * 299 + (bg >> 8 & 255) * 587 + (bg & 255) * 114) / 1000 < 128;
 	COLORREF cap = cref(cfg.bg), txt = cref(cfg.fg);
 	pDwmSet(hwnd, 20, &dark, sizeof dark); /* DWMWA_USE_IMMERSIVE_DARK_MODE */
-	pDwmSet(hwnd, 35, &cap, sizeof cap);   /* DWMWA_CAPTION_COLOR (Windows 11) */
+	if (!cfg.glass) pDwmSet(hwnd, 35, &cap, sizeof cap); /* DWMWA_CAPTION_COLOR (Windows 11); glass keeps the backdrop */
 	pDwmSet(hwnd, 36, &txt, sizeof txt);   /* DWMWA_TEXT_COLOR (Windows 11) */
 }
 
@@ -1125,6 +1366,7 @@ static void relayout(void)
 	if (ww <= 0 || wh <= 0 || !mainp) return;
 	makebuffer();
 	columns();
+	build_bg(mx, mw);
 	int x0 = rightx(), rw = ww - x0;
 	tbh = MulDiv(30, dpi, 96);
 	rvis = rw >= 2 * pad + 8 * cw && wh >= tbh + 2 * pad + 2 * ch;
@@ -2048,9 +2290,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
 		HDC dc = BeginPaint(h, &ps);
-		if (memdc)
-			BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
-			       ps.rcPaint.bottom - ps.rcPaint.top, memdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+		if (memdc) present(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
 		EndPaint(h, &ps);
 		return 0;
 	}
@@ -2194,7 +2434,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	pClosePC = (ClosePC_t)(void *)GetProcAddress(k32, "ClosePseudoConsole");
 	if (!pCreatePC || !pResizePC || !pClosePC) fatal(L"ConPTY is not available (Windows 10 1809+ required).");
 	HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-	if (dwm) pDwmSet = (DwmSetAttr_t)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
+	if (dwm) {
+		pDwmSet = (DwmSetAttr_t)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
+		pDwmExtend = (DwmExtend_t)(void *)GetProcAddress(dwm, "DwmExtendFrameIntoClientArea");
+	}
+	load_picture();
 
 	HDC sdc = GetDC(NULL);
 	dpi = GetDeviceCaps(sdc, LOGPIXELSY);
@@ -2224,6 +2468,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
 		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
 	}
+	setup_glass();
 	style_titlebar();
 	if (cfg.opacity < 100) setopacity(cfg.opacity);
 

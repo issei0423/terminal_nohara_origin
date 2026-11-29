@@ -46,9 +46,26 @@ nterm [-f フォント] [-s サイズ] [-g 列x行] [-t タイトル] [-e コマ
 
 ### Windows の設定（nterm.ini）
 
-`nterm.exe` と同じフォルダか `%APPDATA%\nterm\nterm.ini` に置くと読み込まれます（再ビルド不要）。
+`nterm.exe` と同じフォルダの `nterm.ini` を読み、`%APPDATA%\nterm\nterm.ini` があればその設定で上書きします（再ビルド不要）。
+自分だけの設定（背景の絵など）は `%APPDATA%` 側に書くと、リポジトリを汚しません。
 サンプルはリポジトリの `nterm.ini` にあります。フォント、日本語フォント、サイズ、行間、余白、
 テーマ（`dark` / `light`）、色、透明度、3列の比率（`layout=2:6:2`）、カーソル点滅、起動するシェル（`powershell.exe`、`wsl.exe` など）を設定できます。
+
+背景を透かす設定です（Windows 11）：
+
+```ini
+; すりガラス（acrylic / mica / none）。文字は透けず、背景の色の部分だけが透ける
+glass=acrylic
+; 背景の濃さ 0-100
+glass_opacity=72
+; メインの列に薄く出す絵（PNG / JPEG）。相対パスは、その ini のあるフォルダから
+background_image=watermark.png
+background_image_opacity=14
+; 列の幅・高さの短いほうに対する大きさ（%）
+background_image_size=45
+; center / top-left / top-right / bottom-left / bottom-right
+background_image_position=bottom-right
+```
 
 既定のフォントは Cascadia Mono（無ければ Consolas）で、日本語など足りない文字は
 BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシック）で表示します。
