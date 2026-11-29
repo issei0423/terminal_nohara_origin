@@ -41,33 +41,48 @@ make
 ## 使い方
 
 ```
-nterm [-f フォント] [-g 列x行] [-t タイトル] [-e コマンド [引数...]]
+nterm [-f フォント] [-s サイズ] [-g 列x行] [-t タイトル] [-e コマンド [引数...]]
 ```
 
-- Linux: `-f` は fontconfig 形式（例: `-f "JetBrains Mono:size=13"`）。日本語グリフは fontconfig のフォールバックで自動的に補われます。
-- Windows: `-f "MS Gothic" -s 12` のようにフォント名とポイント数を指定します。既定のシェルは `%COMSPEC%`（cmd.exe）で、`nterm -e powershell` のように変えられます（`src/config.h` の `cfg_shell` でも変更可）。
+### Windows の設定（nterm.ini）
+
+`nterm.exe` と同じフォルダか `%APPDATA%\nterm\nterm.ini` に置くと読み込まれます（再ビルド不要）。
+サンプルはリポジトリの `nterm.ini` にあります。フォント、日本語フォント、サイズ、行間、余白、
+テーマ（`dark` / `light`）、色、透明度、カーソル点滅、起動するシェル（`powershell.exe`、`wsl.exe` など）を設定できます。
+
+既定のフォントは Cascadia Mono（無ければ Consolas）で、日本語など足りない文字は
+BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシック）で表示します。
+罫線（`┌─┐`）とブロック文字（`█▀▄░▒▓`）はフォントを使わずに描画するので、行間を空けても線がきれいにつながります。
+
+### キー操作（Windows）
 
 | 操作 | キー |
 |---|---|
-| コピー | Ctrl+Shift+C（Linux はマウスで選択すると PRIMARY にも入る / Windows は選択するとクリップボードにコピー） |
-| 貼り付け | Ctrl+Shift+V、Shift+Insert、中クリック（Windows は右クリックも） |
-| スクロールバック | Shift+PageUp / Shift+PageDown、マウスホイール |
+| 新しいタブ / タブを閉じる | Ctrl+Shift+T / Ctrl+Shift+W（タブバーの `+`、中クリックでも可） |
+| タブ切り替え | Ctrl+Tab / Ctrl+Shift+Tab、タブバー上でホイール |
+| コピー | 選択するだけ（または Ctrl+Shift+C） |
+| 貼り付け | Ctrl+Shift+V、Shift+Insert、右クリック |
+| 文字サイズ | Ctrl+ホイール、Ctrl+`+` / Ctrl+`-` / Ctrl+0 |
+| 透明度 | Ctrl+Shift+ホイール |
+| URL を開く | Ctrl+クリック |
+| スクロールバック | Shift+PageUp / Shift+PageDown、ホイール |
 | 単語選択 / 行選択 | ダブルクリック / トリプルクリック |
-| 文字サイズ変更 | Ctrl+マウスホイール（Windows） |
 
-設定（フォント、色、スクロールバック行数、Windows で使うシェル）は `src/config.h` を編集して再ビルドします（suckless 方式）。
+### Linux
+
+`-f` は fontconfig 形式（例: `-f "JetBrains Mono:size=13"`）。コピーは選択（PRIMARY）と Ctrl+Shift+C、
+貼り付けは Ctrl+Shift+V / Shift+Insert / 中クリック。設定は `src/config.h` を編集して再ビルドします。
 
 ## 対応している機能
 
-- 256 色、TrueColor、太字、下線、反転、取り消し線
-- 全角文字（日本語）、絵文字、DEC 罫線文字
+- 256 色、TrueColor、太字、下線、反転、取り消し線、薄字
+- 全角文字（日本語）、絵文字、罫線・ブロック文字
 - 代替スクリーン（vim, less, htop など）、スクロール領域、挿入/削除
 - マウスレポート（X10 / 1002 / 1003 / SGR 1006）、bracketed paste、フォーカスイベント
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
-- 日本語入力（X11 は XIM、Windows は IMM）
-- Windows: モニタごとの DPI スケーリング（Per-Monitor V2）
+- 日本語入力（Windows は IMM、X11 は XIM）
+- Windows: タブ、ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
 
 ## 意図的に入れていないもの
 
-軽さを優先して、リガチャ、合成文字（結合文字は捨てる）、画像プロトコル、タブ、
-設定ファイルの実行時読み込みは入れていません。
+軽さを優先して、リガチャ、結合文字（捨てる）、画像プロトコル、画面分割は入れていません。

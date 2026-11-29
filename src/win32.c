@@ -18,6 +18,7 @@
 #include <wchar.h>
 
 #include "term.h"
+#include "boxdraw.h"
 
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
@@ -388,9 +389,74 @@ static int towide(uint32_t cp, WCHAR *w)
 static int gx(int x) { return pad + x * cw; }
 static int gy(int y) { return tbh + pad + y * ch; }
 
-static void drawglyph(uint32_t cp, int x, int y, int cells, int bold, uint32_t fg)
+/* box drawing (U+2500..257F) and block elements (U+2580..259F) are drawn as shapes so that
+ * they fill the cell exactly and connect across lines, whatever the font and line spacing */
+static int special(uint32_t cp)
+{
+	return (cp >= 0x2500 && cp <= 0x257f && boxarms[cp - 0x2500]) || (cp >= 0x2580 && cp <= 0x259f);
+}
+
+static uint32_t mix(uint32_t a, uint32_t b, int pct) /* pct of a */
+{
+	uint32_t r = 0;
+	for (int s = 0; s <= 16; s += 8)
+		r |= (((a >> s & 255) * pct + (b >> s & 255) * (100 - pct)) / 100) << s;
+	return r;
+}
+
+static int armthick(int wt, int lt) { return wt == 2 ? lt * 2 + (lt == 1) : wt == 3 ? lt * 3 : lt; }
+
+static void bline(int vert, int c, int a, int b, int t, int dbl, int lt, uint32_t fg)
+{
+	int o = c - t / 2;
+	if (vert) {
+		if (dbl) { fillrect(o, a, lt, b - a, fg); fillrect(o + t - lt, a, lt, b - a, fg); }
+		else fillrect(o, a, t, b - a, fg);
+	} else {
+		if (dbl) { fillrect(a, o, b - a, lt, fg); fillrect(a, o + t - lt, b - a, lt, fg); }
+		else fillrect(a, o, b - a, t, fg);
+	}
+}
+
+static void drawspecial(uint32_t cp, int x0, int y0, int w, uint32_t fg, uint32_t bg)
+{
+	int h = ch;
+	if (cp >= 0x2580) {
+		static const unsigned char quad[10] = { 4, 8, 1, 13, 9, 7, 11, 2, 6, 14 }; /* 1 UL 2 UR 4 LL 8 LR */
+		int n;
+		switch (cp) {
+		case 0x2580: fillrect(x0, y0, w, h / 2, fg); return;
+		case 0x2590: fillrect(x0 + w / 2, y0, w - w / 2, h, fg); return;
+		case 0x2591: fillrect(x0, y0, w, h, mix(fg, bg, 25)); return;
+		case 0x2592: fillrect(x0, y0, w, h, mix(fg, bg, 50)); return;
+		case 0x2593: fillrect(x0, y0, w, h, mix(fg, bg, 75)); return;
+		case 0x2594: fillrect(x0, y0, w, h / 8 ? h / 8 : 1, fg); return;
+		case 0x2595: n = w / 8 ? w / 8 : 1; fillrect(x0 + w - n, y0, n, h, fg); return;
+		}
+		if (cp <= 0x2588) { n = h * (int)(cp - 0x2580) / 8; fillrect(x0, y0 + h - n, w, n, fg); return; }
+		if (cp <= 0x258f) { n = w * (int)(0x2590 - cp) / 8; fillrect(x0, y0, n, h, fg); return; }
+		n = quad[cp - 0x2596];
+		if (n & 1) fillrect(x0, y0, w / 2, h / 2, fg);
+		if (n & 2) fillrect(x0 + w / 2, y0, w - w / 2, h / 2, fg);
+		if (n & 4) fillrect(x0, y0 + h / 2, w / 2, h - h / 2, fg);
+		if (n & 8) fillrect(x0 + w / 2, y0 + h / 2, w - w / 2, h - h / 2, fg);
+		return;
+	}
+	int a = boxarms[cp - 0x2500], lt = MulDiv(1, dpi, 96);
+	int u = a & 3, r = a >> 2 & 3, d = a >> 4 & 3, l = a >> 6 & 3;
+	int tu = armthick(u, lt), tr = armthick(r, lt), td = armthick(d, lt), tl = armthick(l, lt);
+	int mx = x0 + w / 2, my = y0 + h / 2;
+	int hmax = (l || r) ? (tl > tr ? tl : tr) : 0, vmax = (u || d) ? (tu > td ? tu : td) : 0;
+	if (u) bline(1, mx, y0, my + (hmax + 1) / 2, tu, u == 3, lt, fg);
+	if (d) bline(1, mx, my - hmax / 2, y0 + h, td, d == 3, lt, fg);
+	if (l) bline(0, my, x0, mx + (vmax + 1) / 2, tl, l == 3, lt, fg);
+	if (r) bline(0, my, mx - vmax / 2, x0 + w, tr, r == 3, lt, fg);
+}
+
+static void drawglyph(uint32_t cp, int x, int y, int cells, int bold, uint32_t fg, uint32_t bg)
 {
 	WCHAR w[2];
+	if (special(cp)) { drawspecial(cp, gx(x), gy(y), cells * cw, fg, bg); return; }
 	int n = towide(cp, w), px = gx(x);
 	SelectObject(memdc, has_glyph(cp) ? font[bold] : jpfont[bold]);
 	SetTextColor(memdc, cref(fg));
@@ -437,8 +503,8 @@ static void drawrow(int y)
 		const Cell *c = &l[x];
 		if (c->attr & (A_WDUMMY | A_INVISIBLE) || c->cp == ' ' || c->cp == 0) { x++; continue; }
 		int bold = !!(c->attr & A_BOLD);
-		if ((c->attr & A_WIDE) || !has_glyph(c->cp)) {
-			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, bold, fgs[x]);
+		if ((c->attr & A_WIDE) || special(c->cp) || !has_glyph(c->cp)) {
+			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, bold, fgs[x], bgs[x]);
 			x++;
 			continue;
 		}
@@ -449,7 +515,7 @@ static void drawrow(int y)
 			if (fgs[x] != fg || !!(d->attr & A_BOLD) != bold || (d->attr & (A_WIDE | A_WDUMMY | A_INVISIBLE)))
 				break;
 			uint32_t cp = d->cp ? d->cp : ' ';
-			if (!has_glyph(cp)) break;
+			if (special(cp) || !has_glyph(cp)) break;
 			wb[k] = (WCHAR)cp; dx[k++] = cw;
 			x++;
 		}
@@ -489,7 +555,7 @@ static void drawcursor(void)
 	} else {
 		fillrect(px, py, w, ch, T->curcol);
 		if (c->cp != ' ' && c->cp && !(c->attr & A_WDUMMY))
-			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, !!(c->attr & A_BOLD), term_rgb(T, COL_DEFBG));
+			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, !!(c->attr & A_BOLD), term_rgb(T, COL_DEFBG), T->curcol);
 	}
 }
 

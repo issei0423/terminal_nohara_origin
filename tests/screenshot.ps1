@@ -11,7 +11,7 @@ public static class W {
 }
 '@
 $demo = Join-Path $PWD 'tests\demo.ps1'
-$p = Start-Process .\nterm.exe -PassThru -ArgumentList "-g 92x22 -e powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$demo`""
+$p = Start-Process .\nterm.exe -PassThru -ArgumentList "-g 92x24 -e powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$demo`""
 Start-Sleep 6
 $p.Refresh()
 $h = $p.MainWindowHandle
