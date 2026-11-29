@@ -31,4 +31,26 @@ int side_gitdir(const char *dotgit, char *out, size_t n);
 /* window length as a short UTF-8 label: 300 -> "5時間", 10080 -> "7日" */
 void side_window_label(int minutes, char *out, size_t n);
 
+/* ---------- AI memo: what a Claude Code or Codex session log says ---------- */
+
+enum { MEMO_THINK = 1, MEMO_TEXT, MEMO_TOOL, MEMO_FAIL };
+
+/* kind: MEMO_*; when: unix seconds (0 if unknown); name: tool name (MEMO_TOOL / MEMO_FAIL), else "";
+ * text: the thought or message (MEMO_THINK / MEMO_TEXT) or the tool's target such as a file name */
+typedef void (*MemoFn)(void *ud, int kind, long long when, const char *name, const char *text);
+
+typedef struct {
+	char id[16][72], name[16][40]; /* recent tool call ids, to name a failure */
+	int next;
+} MemoState;
+
+/* one line (NUL terminated) of a session log. Calls fn for each event; returns how many */
+int side_memo_line(const char *line, MemoState *st, MemoFn fn, void *ud);
+
+/* the cwd in a Codex session log's session_meta line. Returns 1 when found */
+int side_codex_cwd(const char *text, char *out, size_t n);
+
+/* "2026-11-29T15:42:00.123Z" -> unix seconds, 0 when it does not parse */
+long long side_iso_time(const char *s);
+
 #endif

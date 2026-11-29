@@ -35,6 +35,7 @@
 #define TIMER_BLINK  2
 #define TIMER_SIDE   3 /* re-read the side column data */
 #define TIMER_GRAPH  4 /* look for changes in .git */
+#define TIMER_MEMO   5 /* follow the AI session log */
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
@@ -195,7 +196,8 @@ typedef struct {
 
 /* one window = one project. The main terminal sits between two side columns; the right column
  * has tabs: a second terminal, the AI memo and the commit graph (a terminal fed by git log) */
-static Pane *mainp, *rtermp, *graphp;
+static Pane *mainp, *rtermp, *graphp, *thinkp, *toolp; /* thinkp / toolp: the AI memo tab */
+#define NPANES 5
 static Pane *focusp; /* gets the keyboard */
 static Pane *DP;     /* the pane being drawn */
 static Pane *selp;   /* the pane of the last mouse selection */
@@ -235,8 +237,8 @@ static void fillrect(int x, int y, int w, int h, uint32_t rgb)
 
 static Pane *findpane(int id)
 {
-	Pane *ps[3] = { mainp, rtermp, graphp };
-	for (int i = 0; i < 3; i++)
+	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	for (int i = 0; i < NPANES; i++)
 		if (ps[i] && ps[i]->id == id) return ps[i];
 	return NULL;
 }
@@ -906,7 +908,8 @@ static int visible(const Pane *p)
 {
 	if (!p) return 0;
 	if (p == mainp) return 1;
-	return rvis && ((p == rtermp && rtab == 0) || (p == graphp && rtab == 2));
+	return rvis && ((p == rtermp && rtab == 0) || ((p == thinkp || p == toolp) && rtab == 1) ||
+	               (p == graphp && rtab == 2));
 }
 
 /* the right column's x (after the divider) */
@@ -936,13 +939,50 @@ static void drawtabs(int x0, int w)
 	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 }
 
+/* the session log the AI memo follows */
+static struct {
+	WCHAR path[MAX_PATH];
+	int who;             /* 0 none, 1 Claude Code, 2 Codex */
+	long long off;       /* bytes read so far */
+	long long mtime;     /* when the log was last written, unix seconds */
+	MemoState st;
+	char *part;          /* an incomplete last line */
+	size_t plen;
+	int skip;            /* drop up to the first newline (we started in the middle of a line) */
+	int any;             /* something is in the thoughts pane */
+} memo;
+
+static void drawframe(Pane *p);
+
+static void memohead(int x, int y, int w, int h, const WCHAR *title, const WCHAR *right)
+{
+	int g = MulDiv(10, dpi, 96);
+	if (h <= 0) return;
+	fillrect(x, y, w, h, cfg.bar);
+	sidetext(title, x + g, y, w - 2 * g, h, uifont, cfg.fg, DT_LEFT);
+	if (right && right[0]) sidetext(right, x + g, y, w - 2 * g, h, uifont, cfg.c[8], DT_RIGHT);
+}
+
 static void drawmemo(int x, int y, int w, int h)
 {
-	int g = MulDiv(12, dpi, 96), lh = MulDiv(18, dpi, 96);
-	fillrect(x, y, w, h, cfg.bg);
+	WCHAR src[64];
+	(void)h;
+	if (!memo.who) {
+		wcscpy(src, L"記録なし");
+	} else {
+		const WCHAR *name = memo.who == 1 ? L"Claude" : L"Codex";
+		long long ago = ((long long)time(NULL) - memo.mtime) / 60;
+		if (ago < 1) _snwprintf(src, 64, L"%ls", name);
+		else if (ago < 120) _snwprintf(src, 64, L"%ls · %lld分前", name, ago);
+		else _snwprintf(src, 64, L"%ls · %lld時間前", name, ago / 60);
+		src[63] = 0;
+	}
 	SetTextAlign(memdc, TA_LEFT | TA_TOP);
-	sidetext(L"AIの考えと使ったツールが、ここに流れる予定", x + g, y + g, w - 2 * g, lh, uifont, cfg.c[8], DT_LEFT);
+	memohead(x, y, w, thinkp->y - y, L"考え", src);
+	memohead(x, thinkp->y + thinkp->h, w, toolp->y - (thinkp->y + thinkp->h), L"ツール", L"");
 	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+	drawframe(thinkp);
+	drawframe(toolp);
 }
 
 /* the parts of a pane that rows do not cover: top padding and below the last row */
@@ -997,8 +1037,8 @@ static void renderpane(Pane *p)
 static void render(void)
 {
 	if (!memdc || !mainp) return;
-	Pane *ps[3] = { mainp, rtermp, graphp };
-	for (int i = 0; i < 3; i++)
+	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	for (int i = 0; i < NPANES; i++)
 		if (visible(ps[i])) renderpane(ps[i]);
 	DP = focusp;
 	if (mainp->t->title_changed) { mainp->t->title_changed = 0; settitle(); }
@@ -1092,6 +1132,9 @@ static void relayout(void)
 	if (rvis) {
 		fitpane(rtermp, x0, tbh, rw, wh - tbh);
 		fitpane(graphp, x0, tbh, rw, wh - tbh);
+		int hh = MulDiv(22, dpi, 96), mh = wh - tbh - 2 * hh, th = mh * 6 / 10;
+		fitpane(thinkp, x0, tbh + hh, rw, th);
+		fitpane(toolp, x0, tbh + 2 * hh + th, rw, mh - th);
 	} else if (focusp != mainp) {
 		focusp = mainp;
 	}
@@ -1193,13 +1236,16 @@ static void say(Pane *p, const char *msg)
 }
 
 static void graph_refresh(void);
+static void memo_pick(void);
 
 static int openpanes(void)
 {
 	mainp = newpane();
 	rtermp = newpane();
 	graphp = newpane();
-	if (!mainp || !rtermp || !graphp) return 0;
+	thinkp = newpane();
+	toolp = newpane();
+	if (!mainp || !rtermp || !graphp || !thinkp || !toolp) return 0;
 	focusp = DP = mainp;
 	RECT cr;
 	GetClientRect(hwnd, &cr);
@@ -1212,6 +1258,7 @@ static int openpanes(void)
 	}
 	settitle();
 	graph_refresh();
+	memo_pick();
 	return 1;
 }
 
@@ -1219,6 +1266,8 @@ static void closeall(void)
 {
 	freepane(rtermp); rtermp = NULL;
 	freepane(graphp); graphp = NULL;
+	freepane(thinkp); thinkp = NULL;
+	freepane(toolp); toolp = NULL;
 	freepane(mainp); mainp = NULL;
 	focusp = DP = selp = NULL;
 	DestroyWindow(hwnd);
@@ -1298,7 +1347,7 @@ static DWORD WINAPI graph_thread(LPVOID arg)
 /* write one line of git output, cut at `cols` cells. Escape sequences (colors) pass through;
  * a wide character counts two cells. Without this the terminal would pile the overflow into
  * the last cell, since autowrap is off */
-static void graph_line(Term *t, const char *s, size_t n, int cols)
+static void cutline(Term *t, const char *s, size_t n, int cols)
 {
 	size_t i = 0;
 	int used = 0;
@@ -1343,7 +1392,7 @@ static void graph_fill(int cols, int rows)
 			const char *nl = memchr(s, '\n', (size_t)(e - s));
 			size_t k = nl ? (size_t)(nl - s) : (size_t)(e - s);
 			if (k && s[k - 1] == '\r') k--;
-			graph_line(t, s, k, cols);
+			cutline(t, s, k, cols);
 			if (!nl || nl + 1 >= e) break;
 			term_write(t, "\r\n", 2);
 			s = nl + 1;
@@ -1391,6 +1440,290 @@ static void graph_refresh(void)
 	HANDLE th = CreateThread(NULL, 0, graph_thread, dir, 0, NULL);
 	if (th) CloseHandle(th);
 	else { graph_busy = 0; free(dir); }
+}
+
+/* ---------- AI memo: follow the newest Claude Code / Codex session log of this folder ---------- */
+
+/* give a memo pane a fresh, empty terminal of its current size */
+static void memo_term(Pane *p, const char *init)
+{
+	Term *t = term_new(p->t->cols, p->t->rows, 5000, ttywrite, p);
+	if (!t) return;
+	term_set_colors(t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
+	term_set_selection_color(t, cfg.sel);
+	term_write(t, init, strlen(init));
+	if (selp == p) { selp = NULL; selecting = 0; }
+	term_free(p->t);
+	p->t = t;
+	term_dirty_all(t);
+	p->lastcy = -1;
+}
+
+static void memo_clear(void)
+{
+	memo_term(thinkp, "\033[?25l");        /* thoughts wrap */
+	memo_term(toolp, "\033[?25l\033[?7l"); /* one line per tool, cut at the width */
+	memo.any = 0;
+}
+
+/* text from a log: newlines stay, other control characters (escape sequences too) become spaces */
+static void memo_put(Term *t, const char *s)
+{
+	char buf[1024];
+	size_t k = 0;
+	for (; *s; s++) {
+		unsigned char c = (unsigned char)*s;
+		if (c == '\r') continue;
+		if (c == '\n') { buf[k++] = '\r'; buf[k++] = '\n'; }
+		else buf[k++] = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+		if (k >= sizeof buf - 2) { term_write(t, buf, k); k = 0; }
+	}
+	if (k) term_write(t, buf, k);
+}
+
+static void clean(char *dst, const char *src, size_t n)
+{
+	size_t k = 0;
+	for (; *src && k + 1 < n; src++) dst[k++] = ((unsigned char)*src < 0x20 || *src == 0x7f) ? ' ' : *src;
+	dst[k] = 0;
+}
+
+static void memo_emit(void *ud, int kind, long long when, const char *name, const char *text)
+{
+	char tm[16] = "--:--";
+	(void)ud;
+	if (when > 0) {
+		time_t tt = (time_t)when;
+		struct tm *l = localtime(&tt);
+		if (l) snprintf(tm, sizeof tm, "%02d:%02d", l->tm_hour, l->tm_min);
+	}
+	if (kind == MEMO_THINK || kind == MEMO_TEXT) {
+		Term *t = thinkp->t;
+		char head[64];
+		snprintf(head, sizeof head, "%s\033[90m%s%s\033[0m\r\n", memo.any ? "\r\n" : "", tm,
+		         kind == MEMO_TEXT ? " 発言" : "");
+		term_write(t, head, strlen(head));
+		if (kind == MEMO_TEXT) term_write(t, "\033[36m", 5);
+		memo_put(t, text);
+		term_write(t, "\033[0m\r\n", 6);
+		memo.any = 1;
+	} else {
+		Term *t = toolp->t;
+		char nm[48], tg[256], line[400];
+		clean(nm, name, sizeof nm);
+		clean(tg, text, sizeof tg);
+		if (kind == MEMO_TOOL) snprintf(line, sizeof line, "\033[90m%s\033[0m \033[33m%s\033[0m %s", tm, nm, tg);
+		else if (!strcmp(nm, "?")) snprintf(line, sizeof line, "\033[90m%s\033[0m \033[31m✗ 失敗\033[0m", tm); /* called before we started reading */
+		else snprintf(line, sizeof line, "\033[90m%s\033[0m \033[31m✗ %s 失敗\033[0m", tm, nm);
+		cutline(t, line, strlen(line), t->cols);
+		term_write(t, "\r\n", 2);
+	}
+	schedule();
+}
+
+/* take new bytes of the log; complete lines go to the parser */
+static void memo_feed(const char *b, size_t n)
+{
+	if (memo.skip) { /* started in the middle of a line */
+		const char *nl = memchr(b, '\n', n);
+		if (!nl) return;
+		n -= (size_t)(nl + 1 - b);
+		b = nl + 1;
+		memo.skip = 0;
+	}
+	if (memo.plen + n > (64u << 20)) memo.plen = 0; /* a runaway line: drop it */
+	char *np = realloc(memo.part, memo.plen + n + 1);
+	if (!np) return;
+	memo.part = np;
+	memcpy(np + memo.plen, b, n);
+	memo.plen += n;
+	np[memo.plen] = 0;
+	char *s = np, *e = np + memo.plen, *nl;
+	while ((nl = memchr(s, '\n', (size_t)(e - s))) != NULL) {
+		*nl = 0;
+		side_memo_line(s, &memo.st, memo_emit, NULL);
+		s = nl + 1;
+	}
+	memo.plen = (size_t)(e - s);
+	memmove(np, s, memo.plen);
+	np[memo.plen] = 0;
+}
+
+/* read what has been added to the log since the last time */
+static void memo_poll(void)
+{
+	if (!memo.who) return;
+	HANDLE f = CreateFileW(memo.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	LARGE_INTEGER sz;
+	FILETIME ft;
+	if (GetFileSizeEx(f, &sz)) {
+		if (sz.QuadPart < memo.off) { /* rewritten: start over */
+			memo.off = 0; memo.plen = 0; memo.skip = 0;
+			memset(&memo.st, 0, sizeof memo.st);
+			memo_clear();
+		}
+		LARGE_INTEGER o;
+		o.QuadPart = memo.off;
+		long long left = sz.QuadPart - memo.off;
+		if (left > (8 << 20)) left = 8 << 20; /* the rest next time */
+		char *b = left > 0 && SetFilePointerEx(f, o, NULL, FILE_BEGIN) ? malloc(65536) : NULL;
+		while (b && left > 0) {
+			DWORD got = 0, want = left > 65536 ? 65536 : (DWORD)left;
+			if (!ReadFile(f, b, want, &got, NULL) || !got) break;
+			memo_feed(b, got);
+			memo.off += got;
+			left -= got;
+		}
+		free(b);
+	}
+	if (GetFileTime(f, NULL, NULL, &ft)) memo.mtime = ft2unix(ft);
+	CloseHandle(f);
+}
+
+/* where to start reading so that the recent part of the log is shown: back from the end until
+ * there are enough lines. A single line can be megabytes (an image read by the AI), so a fixed
+ * distance from the end could land inside one line and show nothing */
+static long long memo_start(const WCHAR *path)
+{
+	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	LARGE_INTEGER sz;
+	long long pos = 0;
+	if (f == INVALID_HANDLE_VALUE) return 0;
+	if (GetFileSizeEx(f, &sz)) {
+		char *b = malloc(65536);
+		int lines = 0;
+		pos = sz.QuadPart;
+		while (b && pos > 0 && lines < 300 && sz.QuadPart - pos < (16 << 20)) {
+			DWORD want = pos > 65536 ? 65536 : (DWORD)pos, got = 0;
+			LARGE_INTEGER o;
+			o.QuadPart = pos - want;
+			if (!SetFilePointerEx(f, o, NULL, FILE_BEGIN) || !ReadFile(f, b, want, &got, NULL) || got != want) break;
+			pos -= want;
+			for (DWORD i = 0; i < got; i++) lines += b[i] == '\n';
+		}
+		free(b);
+	}
+	CloseHandle(f);
+	return pos;
+}
+
+static void memo_open(const WCHAR *path, int who)
+{
+	wcscpy(memo.path, path);
+	memo.who = who;
+	memset(&memo.st, 0, sizeof memo.st);
+	memo.plen = 0;
+	memo_clear();
+	memo.off = memo_start(path); /* the recent part only */
+	memo.skip = memo.off > 0;
+	memo_poll();
+}
+
+/* "C:/Users/a/" -> "c:\users\a" for comparing folders */
+static void normdir(WCHAR *s)
+{
+	size_t n;
+	for (WCHAR *c = s; *c; c++) *c = *c == L'/' ? L'\\' : towlower(*c);
+	while ((n = wcslen(s)) > 3 && s[n - 1] == L'\\') s[n - 1] = 0;
+}
+
+/* is the Codex log at path a session in this folder? (cached: a log's folder never changes) */
+static int codex_here(const WCHAR *path, const WCHAR *name)
+{
+	static struct { WCHAR name[128]; int here; } cache[64];
+	static int next;
+	char cwd[MAX_PATH];
+	int here = 0;
+	for (int i = 0; i < 64; i++)
+		if (cache[i].name[0] && !wcscmp(cache[i].name, name)) return cache[i].here;
+	/* the session_meta line is the first one: read the head of the file */
+	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f != INVALID_HANDLE_VALUE) {
+		char *b = malloc(65537);
+		DWORD got = 0;
+		if (b && ReadFile(f, b, 65536, &got, NULL)) {
+			b[got] = 0;
+			if (side_codex_cwd(b, cwd, sizeof cwd)) {
+				WCHAR w[MAX_PATH], d[MAX_PATH];
+				u2w(cwd, w, MAX_PATH);
+				wcscpy(d, side.dir);
+				normdir(w);
+				normdir(d);
+				here = !wcscmp(w, d);
+			}
+		}
+		free(b);
+		CloseHandle(f);
+	}
+	wcsncpy(cache[next].name, name, 127);
+	cache[next].name[127] = 0;
+	cache[next].here = here;
+	next = (next + 1) % 64;
+	return here;
+}
+
+/* follow the newest log of this folder: Claude Code's or Codex's, whichever was written last */
+static void memo_pick(void)
+{
+	WCHAR root[MAX_PATH], dir[MAX_PATH], best[MAX_PATH] = L"", f[8][128];
+	long long mt[8], bt = -1;
+	int bw = 0;
+
+	/* Claude Code: ~/.claude/projects/<the folder, every character but a-z A-Z 0-9 as '-'>, newest .jsonl */
+	if (homedir(L"CLAUDE_CONFIG_DIR", L".claude", root) && wcslen(root) + wcslen(side.dir) + 16 < MAX_PATH) {
+		WCHAR m[MAX_PATH];
+		size_t k = 0;
+		for (const WCHAR *c = side.dir; *c; c++)
+			m[k++] = ((*c >= L'a' && *c <= L'z') || (*c >= L'A' && *c <= L'Z') || (*c >= L'0' && *c <= L'9')) ? *c : L'-';
+		m[k] = 0;
+		_snwprintf(dir, MAX_PATH, L"%ls\\projects\\%ls", root, m);
+		dir[MAX_PATH - 1] = 0;
+		if (listdir(dir, L"*.jsonl", 0, f, mt, 1) == 1) {
+			_snwprintf(best, MAX_PATH, L"%ls\\%ls", dir, f[0]);
+			best[MAX_PATH - 1] = 0;
+			bt = mt[0];
+			bw = 1;
+		}
+	}
+
+	/* Codex: sessions\YYYY\MM\DD\*.jsonl whose session_meta cwd is this folder (the last 3 days with logs) */
+	if (homedir(L"CODEX_HOME", L".codex", root) && wcslen(root) < MAX_PATH - 64) {
+		WCHAR y[1][128], m[2][128], d[3][128], yp[MAX_PATH], mp[MAX_PATH], dp[MAX_PATH], fp[MAX_PATH];
+		int days = 0;
+		wcscat(root, L"\\sessions");
+		if (listdir(root, L"*", 1, y, NULL, 1) == 1) {
+			_snwprintf(yp, MAX_PATH, L"%ls\\%ls", root, y[0]);
+			int nm = listdir(yp, L"*", 1, m, NULL, 2);
+			for (int im = 0; im < nm && days < 3; im++) {
+				_snwprintf(mp, MAX_PATH, L"%ls\\%ls", yp, m[im]);
+				int nd = listdir(mp, L"*", 1, d, NULL, 3);
+				for (int id = 0; id < nd && days < 3; id++, days++) {
+					_snwprintf(dp, MAX_PATH, L"%ls\\%ls", mp, d[id]);
+					int nf = listdir(dp, L"*.jsonl", 0, f, mt, 8);
+					for (int i = 0; i < nf; i++) {
+						if (mt[i] <= bt) break; /* newest first: the rest are older than what we have */
+						_snwprintf(fp, MAX_PATH, L"%ls\\%ls", dp, f[i]);
+						fp[MAX_PATH - 1] = 0;
+						if (codex_here(fp, f[i])) { wcscpy(best, fp); bt = mt[i]; bw = 2; break; }
+					}
+				}
+			}
+		}
+	}
+
+	if (bw && (bw != memo.who || wcscmp(best, memo.path))) {
+		memo_open(best, bw);
+		if (rvis && rtab == 1) { drawsides(); render(); }
+	} else if (!bw && !memo.any) {
+		memo.who = 0;
+		memo.path[0] = 0;
+		if (!thinkp->t->sb_len && thinkp->t->cy == 0 && thinkp->t->cx == 0)
+			memo_put(thinkp->t, "このフォルダの Claude Code / Codex の記録は、まだありません");
+	}
 }
 
 /* ---------- clipboard ---------- */
@@ -1558,8 +1891,8 @@ static void charin(WCHAR c, int alt)
 /* the visible pane under (px, py) */
 static Pane *paneat(int px, int py)
 {
-	Pane *ps[3] = { mainp, rtermp, graphp };
-	for (int i = 0; i < 3; i++) {
+	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	for (int i = 0; i < NPANES; i++) {
 		Pane *p = ps[i];
 		if (visible(p) && px >= p->x && px < p->x + p->w && py >= p->y && py < p->y + p->h) return p;
 	}
@@ -1602,8 +1935,8 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 	Pane *p = selecting ? selp : paneat(px, py);
 	if (!p) return;
 	Term *t = p->t;
-	/* a click moves the keyboard to a terminal; the graph only takes selections */
-	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && p != graphp) setfocus(p);
+	/* a click moves the keyboard to a terminal; the graph and the memo only take selections */
+	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && (p == mainp || p == rtermp)) setfocus(p);
 	int x = clampi((px - p->x - pad) / cw, 0, t->cols - 1), y = clampi((py - p->y - pad) / ch, 0, t->rows - 1);
 	if (px < p->x + pad) x = 0;
 	if (py < p->y + pad) y = 0;
@@ -1679,6 +2012,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			render();
 		} else if (wp == TIMER_GRAPH && mainp) {
 			graph_refresh();
+		} else if (wp == TIMER_MEMO && mainp) {
+			static int ticks;
+			if (++ticks % 4 == 0) memo_pick(); /* about every 3 s: has another session become the newest? */
+			memo_poll();
 		} else if (wp == TIMER_BLINK && mainp) {
 			blink_on = !blink_on;
 			T->dirty[T->cy] = 1;
@@ -1894,6 +2231,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	load_side();
 	SetTimer(hwnd, TIMER_SIDE, 30000, NULL);
 	SetTimer(hwnd, TIMER_GRAPH, 2000, NULL);
+	SetTimer(hwnd, TIMER_MEMO, 700, NULL);
 	if (!openpanes()) { /* the window exists now, so pty messages have somewhere to go */
 		WCHAR msg[MAX_PATH + 64];
 		_snwprintf(msg, MAX_PATH + 64, L"cannot start: %ls", startcmd);

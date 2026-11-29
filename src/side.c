@@ -143,3 +143,294 @@ void side_window_label(int minutes, char *out, size_t n)
 	else if (minutes > 0) snprintf(out, n, "%d分", minutes);
 	else snprintf(out, n, "?");
 }
+
+/* ---------- more JSON: any value, arrays, strings ---------- */
+
+/* the position after the value at p */
+static const char *jskip(const char *p)
+{
+	p = ws(p);
+	if (*p == '"') return skipstr(p);
+	if (*p == '{' || *p == '[') {
+		int depth = 0;
+		for (; *p; p++) {
+			if (*p == '"') { p = skipstr(p) - 1; continue; }
+			if (*p == '{' || *p == '[') depth++;
+			else if ((*p == '}' || *p == ']') && --depth == 0) return p + 1;
+		}
+		return p;
+	}
+	while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
+	return p;
+}
+
+/* arr at '[': the next element after *it (NULL for the first), or NULL at the end */
+static const char *jnext(const char *arr, const char **it)
+{
+	const char *p;
+	if (!*it) {
+		p = ws(arr + 1);
+	} else {
+		p = ws(jskip(*it));
+		if (*p != ',') return NULL;
+		p = ws(p + 1);
+	}
+	if (!*p || *p == ']') return NULL;
+	return *it = p;
+}
+
+/* is the value at v the string s? */
+static int jeq(const char *v, const char *s)
+{
+	size_t n = strlen(s);
+	return v && *v == '"' && !strncmp(v + 1, s, n) && v[n + 1] == '"';
+}
+
+static int hex4(const char *p, unsigned *out)
+{
+	unsigned v = 0;
+	for (int i = 0; i < 4; i++) {
+		char c = p[i];
+		v <<= 4;
+		if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+		else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+		else return 0;
+	}
+	*out = v;
+	return 1;
+}
+
+static char *put_utf8(char *q, unsigned cp)
+{
+	if (cp < 0x80) { *q++ = (char)cp; }
+	else if (cp < 0x800) { *q++ = (char)(0xc0 | cp >> 6); *q++ = (char)(0x80 | (cp & 63)); }
+	else if (cp < 0x10000) { *q++ = (char)(0xe0 | cp >> 12); *q++ = (char)(0x80 | (cp >> 6 & 63)); *q++ = (char)(0x80 | (cp & 63)); }
+	else { *q++ = (char)(0xf0 | cp >> 18); *q++ = (char)(0x80 | (cp >> 12 & 63)); *q++ = (char)(0x80 | (cp >> 6 & 63)); *q++ = (char)(0x80 | (cp & 63)); }
+	return q;
+}
+
+/* the string at v, unescaped, malloc'd. NULL when v is not a string */
+static char *jstrdup(const char *v)
+{
+	if (!v || *v != '"') return NULL;
+	char *o = malloc((size_t)(skipstr(v) - v) + 4), *q = o;
+	if (!o) return NULL;
+	for (const char *p = v + 1; *p && *p != '"'; p++) {
+		if (*p != '\\' || !p[1]) { *q++ = *p; continue; }
+		switch (*++p) {
+		case 'n': *q++ = '\n'; break;
+		case 't': *q++ = '\t'; break;
+		case 'r': *q++ = '\r'; break;
+		case 'b': case 'f': *q++ = ' '; break;
+		case 'u': {
+			unsigned cp, lo;
+			if (!hex4(p + 1, &cp)) { *q++ = 'u'; break; }
+			p += 4;
+			if (cp >= 0xd800 && cp < 0xdc00 && p[1] == '\\' && p[2] == 'u' && hex4(p + 3, &lo) && lo >= 0xdc00 && lo < 0xe000) {
+				cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+				p += 6;
+			} else if (cp >= 0xd800 && cp < 0xe000) {
+				cp = 0xfffd; /* a lone surrogate */
+			}
+			q = put_utf8(q, cp);
+			break;
+		}
+		default: *q++ = *p; /* \" \\ \/ */
+		}
+	}
+	*q = 0;
+	return o;
+}
+
+/* ---------- time ---------- */
+
+long long side_iso_time(const char *s)
+{
+	int y, mo, d, h, mi, sec;
+	if (!s || sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d", &y, &mo, &d, &h, &mi, &sec) != 6) return 0;
+	if (mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+	/* days from 1970-01-01 (Howard Hinnant's days_from_civil) */
+	y -= mo <= 2;
+	long long era = (y >= 0 ? y : y - 399) / 400;
+	unsigned yoe = (unsigned)(y - era * 400);
+	unsigned doy = (unsigned)((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+	unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	long long days = era * 146097 + (long long)doe - 719468;
+	return days * 86400 + h * 3600 + mi * 60 + sec;
+}
+
+/* ---------- AI memo ---------- */
+
+static int blank(const char *s)
+{
+	for (; s && *s; s++)
+		if (*s != ' ' && *s != '\n' && *s != '\r' && *s != '\t') return 0;
+	return 1;
+}
+
+/* the first line of s, trimmed, into out */
+static void firstline(const char *s, char *out, size_t n)
+{
+	while (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t') s++;
+	copyline(s, out, n);
+}
+
+/* what a tool works on, from its input object: a description, a file name, a pattern, a command ... */
+static void tool_target(const char *input, char *out, size_t n)
+{
+	static const char *const keys[] = { "description", "file_path", "path", "notebook_path", "pattern", "command",
+	                                    "cmd", "url", "query", "skill", "task_name", "subject", "prompt", NULL };
+	out[0] = 0;
+	if (!input || *input != '{') return;
+	for (int i = 0; keys[i]; i++) {
+		const char *v = jkey(input, keys[i]);
+		char *s = NULL;
+		if (v && *v == '[') { /* a command as a list: ["bash", "-lc", "ls"] -> the last part */
+			const char *it = NULL, *e, *last = NULL;
+			while ((e = jnext(v, &it)) != NULL) last = e;
+			s = jstrdup(last);
+		} else {
+			s = jstrdup(v);
+		}
+		if (s && !blank(s)) {
+			const char *t = s;
+			if (i == 1 || i == 2 || i == 3) { /* a path: its last part */
+				const char *b = strrchr(t, '/'), *c = strrchr(t, '\\');
+				if (c > b) b = c;
+				if (b && b[1]) t = b + 1;
+			}
+			firstline(t, out, n);
+			free(s);
+			return;
+		}
+		free(s);
+	}
+}
+
+static void remember(MemoState *st, const char *id, const char *name)
+{
+	if (!st || !id) return;
+	snprintf(st->id[st->next], sizeof st->id[0], "%s", id);
+	snprintf(st->name[st->next], sizeof st->name[0], "%s", name);
+	st->next = (st->next + 1) % 16;
+}
+
+static const char *recall(const MemoState *st, const char *id)
+{
+	for (int i = 0; st && id && i < 16; i++)
+		if (st->id[i][0] && !strcmp(st->id[i], id)) return st->name[i];
+	return "?";
+}
+
+/* "**Inspecting files**" -> "Inspecting files" (Codex reasoning summaries are bold headings) */
+static void unbold(char *s)
+{
+	char *q = s;
+	for (char *p = s; *p; p++) {
+		if (p[0] == '*' && p[1] == '*') { p++; continue; }
+		*q++ = *p;
+	}
+	*q = 0;
+}
+
+static int emit_text(MemoFn fn, void *ud, int kind, long long when, const char *v)
+{
+	char *s = jstrdup(v);
+	int n = 0;
+	if (s && !blank(s)) {
+		if (kind == MEMO_THINK) unbold(s);
+		char *b = s, *e = s + strlen(s);
+		while (*b == '\n' || *b == '\r') b++; /* blank lines around the text */
+		while (e > b && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
+		*e = 0;
+		fn(ud, kind, when, "", b);
+		n = 1;
+	}
+	free(s);
+	return n;
+}
+
+static int claude_line(const char *root, const char *type, long long when, MemoState *st, MemoFn fn, void *ud)
+{
+	const char *msg = jkey(root, "message"), *content, *it = NULL, *el;
+	int n = 0;
+	if (!msg || *msg != '{' || !(content = jkey(msg, "content")) || *content != '[') return 0;
+	while ((el = jnext(content, &it)) != NULL) {
+		if (*el != '{') continue;
+		const char *t = jkey(el, "type");
+		if (jeq(type, "assistant") && jeq(t, "thinking")) {
+			n += emit_text(fn, ud, MEMO_THINK, when, jkey(el, "thinking"));
+		} else if (jeq(type, "assistant") && jeq(t, "text")) {
+			n += emit_text(fn, ud, MEMO_TEXT, when, jkey(el, "text"));
+		} else if (jeq(type, "assistant") && jeq(t, "tool_use")) {
+			char *name = jstrdup(jkey(el, "name")), *id = jstrdup(jkey(el, "id")), target[256];
+			tool_target(jkey(el, "input"), target, sizeof target);
+			if (name) { remember(st, id, name); fn(ud, MEMO_TOOL, when, name, target); n++; }
+			free(name); free(id);
+		} else if (jeq(type, "user") && jeq(t, "tool_result")) {
+			const char *e = jkey(el, "is_error");
+			if (e && !strncmp(e, "true", 4)) {
+				char *id = jstrdup(jkey(el, "tool_use_id"));
+				fn(ud, MEMO_FAIL, when, recall(st, id), "");
+				free(id);
+				n++;
+			}
+		}
+	}
+	return n;
+}
+
+static int codex_line(const char *root, long long when, MemoFn fn, void *ud)
+{
+	const char *p = jkey(root, "payload"), *t, *arr, *it = NULL, *el;
+	int n = 0;
+	if (!p || *p != '{') return 0;
+	t = jkey(p, "type");
+	if (jeq(t, "reasoning") && (arr = jkey(p, "summary")) && *arr == '[') {
+		while ((el = jnext(arr, &it)) != NULL)
+			if (*el == '{') n += emit_text(fn, ud, MEMO_THINK, when, jkey(el, "text"));
+	} else if ((jeq(t, "message") && jeq(jkey(p, "role"), "assistant")) || jeq(t, "agent_message")) {
+		if ((arr = jkey(p, "content")) && *arr == '[')
+			while ((el = jnext(arr, &it)) != NULL)
+				if (*el == '{') n += emit_text(fn, ud, MEMO_TEXT, when, jkey(el, "text"));
+	} else if (jeq(t, "function_call") || jeq(t, "custom_tool_call")) {
+		char *name = jstrdup(jkey(p, "name")), target[256] = "";
+		if (jeq(t, "function_call")) { /* arguments is JSON inside a string */
+			char *args = jstrdup(jkey(p, "arguments"));
+			if (args) tool_target(ws(args), target, sizeof target);
+			free(args);
+		} else {
+			char *in = jstrdup(jkey(p, "input"));
+			if (in) firstline(in, target, sizeof target);
+			free(in);
+		}
+		if (name) { fn(ud, MEMO_TOOL, when, name, target); n++; }
+		free(name);
+	}
+	return n;
+}
+
+int side_memo_line(const char *line, MemoState *st, MemoFn fn, void *ud)
+{
+	const char *root = ws(line), *type;
+	if (*root != '{' || !(type = jkey(root, "type"))) return 0;
+	char *ts = jstrdup(jkey(root, "timestamp"));
+	long long when = side_iso_time(ts);
+	free(ts);
+	if (jeq(type, "assistant") || jeq(type, "user")) return claude_line(root, type, when, st, fn, ud);
+	if (jeq(type, "response_item")) return codex_line(root, when, fn, ud);
+	return 0;
+}
+
+int side_codex_cwd(const char *text, char *out, size_t n)
+{
+	const char *root = ws(text), *p;
+	if (!n) return 0;
+	out[0] = 0;
+	if (*root != '{' || !jeq(jkey(root, "type"), "session_meta") || !(p = jkey(root, "payload")) || *p != '{') return 0;
+	char *cwd = jstrdup(jkey(p, "cwd"));
+	if (cwd) snprintf(out, n, "%s", cwd);
+	free(cwd);
+	return out[0] != 0;
+}

@@ -72,12 +72,101 @@ static void labels(void)
 	side_window_label(0, b, sizeof b); CHECK(!strcmp(b, "?"));
 }
 
+/* ---------- AI memo ---------- */
+
+typedef struct { int n, kind[8]; long long when[8]; char name[8][40], text[8][256]; } Got;
+
+static void got(void *ud, int kind, long long when, const char *name, const char *text)
+{
+	Got *g = ud;
+	if (g->n >= 8) return;
+	g->kind[g->n] = kind;
+	g->when[g->n] = when;
+	snprintf(g->name[g->n], sizeof g->name[0], "%s", name);
+	snprintf(g->text[g->n], sizeof g->text[0], "%s", text);
+	g->n++;
+}
+
+static void memo(void)
+{
+	MemoState st;
+	Got g;
+	memset(&st, 0, sizeof st);
+
+	CHECK(side_iso_time("1970-01-01T00:00:00Z") == 0);
+	CHECK(side_iso_time("2026-11-29T15:42:00.123Z") == 1795966920LL);
+	CHECK(side_iso_time("2000-02-29T12:00:00Z") == 951825600LL);
+	CHECK(side_iso_time("nonsense") == 0);
+
+	/* Claude: thinking (with escapes and a surrogate pair), text, two tools */
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"assistant\",\"timestamp\":\"2026-11-29T15:42:00Z\",\"message\":{\"content\":["
+	                     "{\"type\":\"thinking\",\"thinking\":\"\\u4e00\\u884c\\u76ee\\nline \\\"two\\\" \\ud83d\\ude00\"},"
+	                     "{\"type\":\"thinking\",\"thinking\":\"  \"},"
+	                     "{\"type\":\"text\",\"text\":\"hello\"},"
+	                     "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"C:\\\\repo\\\\src\\\\win32.c\"}},"
+	                     "{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"Bash\",\"input\":{\"command\":\"git status\\ngit log\",\"description\":\"Show status\"}}"
+	                     "]}}", &st, got, &g) == 4);
+	CHECK(g.n == 4);
+	CHECK(g.kind[0] == MEMO_THINK && !strcmp(g.text[0], "\xe4\xb8\x80\xe8\xa1\x8c\xe7\x9b\xae\nline \"two\" \xf0\x9f\x98\x80"));
+	CHECK(g.when[0] == 1795966920LL);
+	CHECK(g.kind[1] == MEMO_TEXT && !strcmp(g.text[1], "hello"));
+	CHECK(g.kind[2] == MEMO_TOOL && !strcmp(g.name[2], "Read") && !strcmp(g.text[2], "win32.c"));
+	CHECK(g.kind[3] == MEMO_TOOL && !strcmp(g.name[3], "Bash") && !strcmp(g.text[3], "Show status"));
+
+	/* blank lines around a text are dropped */
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"\\n\\n  hi\\nthere \\n\\n\"}]}}",
+	                     &st, got, &g) == 1);
+	CHECK(!strcmp(g.text[0], "  hi\nthere"));
+
+	/* Claude: a failed tool result names the tool by its id; a good one says nothing */
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"user\",\"message\":{\"content\":["
+	                     "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"ok\"},"
+	                     "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_2\",\"is_error\":true,\"content\":\"exit 1\"}]}}",
+	                     &st, got, &g) == 1);
+	CHECK(g.kind[0] == MEMO_FAIL && !strcmp(g.name[0], "Bash"));
+	/* a user's own message is not a memo */
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"user\",\"message\":{\"content\":\"please\"}}", &st, got, &g) == 0);
+
+	/* Codex: reasoning summary (bold removed), assistant message, function call with JSON arguments */
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"timestamp\":\"2026-11-29T15:42:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\","
+	                     "\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Inspecting files**\"}],\"encrypted_content\":\"x\"}}",
+	                     &st, got, &g) == 1);
+	CHECK(g.kind[0] == MEMO_THINK && !strcmp(g.text[0], "Inspecting files") && g.when[0] == 1795966921LL);
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\","
+	                     "\"arguments\":\"{\\\"command\\\":[\\\"bash\\\",\\\"-lc\\\",\\\"ls -la\\\"]}\"}}", &st, got, &g) == 1);
+	CHECK(g.kind[0] == MEMO_TOOL && !strcmp(g.name[0], "shell") && !strcmp(g.text[0], "ls -la"));
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\","
+	                     "\"content\":[{\"type\":\"input_text\",\"text\":\"secret prompt\"}]}}", &st, got, &g) == 0);
+	CHECK(side_memo_line("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\","
+	                     "\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}", &st, got, &g) == 1);
+	CHECK(g.kind[0] == MEMO_TEXT && !strcmp(g.text[0], "done"));
+
+	/* other lines and broken input */
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}", &st, got, &g) == 0);
+	CHECK(side_memo_line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"unterminated", &st, got, &g) <= 1);
+	CHECK(side_memo_line("", &st, got, &g) == 0);
+
+	char cwd[128];
+	CHECK(side_codex_cwd("{\"timestamp\":\"x\",\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"cwd\":\"C:\\\\Users\\\\a\\\\proj\"}}\n{...",
+	                     cwd, sizeof cwd) && !strcmp(cwd, "C:\\Users\\a\\proj"));
+	CHECK(!side_codex_cwd("{\"type\":\"event_msg\"}", cwd, sizeof cwd));
+}
+
 int main(void)
 {
 	claude();
 	codex();
 	git();
 	labels();
+	memo();
 	if (fails) { printf("%d failed\n", fails); return 1; }
 	printf("side tests passed\n");
 	return 0;
