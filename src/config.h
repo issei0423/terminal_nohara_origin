@@ -2,14 +2,8 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-/* font: fontconfig pattern on X11, face name on Windows */
-#ifdef _WIN32
-static const char *cfg_font = "MS Gothic";
-static const int   cfg_fontsize = 12;          /* points */
-static const wchar_t *cfg_shell = L"";          /* "" = %COMSPEC% (cmd.exe), e.g. L"powershell.exe" */
-#else
-static const char *cfg_font = "monospace:size=12";
-#endif
+/* X11 build only. The Windows build reads nterm.ini at runtime instead (see nterm.ini). */
+static const char *cfg_font = "monospace:size=12";   /* fontconfig pattern */
 
 static const int cfg_cols = 100, cfg_rows = 30;
 static const int cfg_border = 2;               /* inner padding in pixels */

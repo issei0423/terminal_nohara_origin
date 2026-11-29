@@ -952,15 +952,28 @@ void term_focus(Term *t, int in)
 }
 
 /* final colors of a view cell (bold-bright, reverse, selection applied) */
+static uint32_t blend(uint32_t a, uint32_t b)
+{
+	return (((a >> 16 & 255) + (b >> 16 & 255)) / 2) << 16 |
+	       (((a >> 8 & 255) + (b >> 8 & 255)) / 2) << 8 | ((a & 255) + (b & 255)) / 2;
+}
+
+void term_set_selection_color(Term *t, uint32_t bg)
+{
+	t->selbg = bg;
+	t->has_selbg = 1;
+}
+
 void term_cell_colors(Term *t, const Cell *c, int x, int y, uint32_t *fg, uint32_t *bg)
 {
 	uint32_t f = c->fg, b = c->bg;
 	if ((c->attr & A_BOLD) && f < 8) f += 8;
 	uint32_t rf = term_rgb(t, f), rb = term_rgb(t, b);
-	if (c->attr & A_FAINT)
-		rf = ((rf >> 17 & 0x7f) << 16) | ((rf >> 9 & 0x7f) << 8) | (rf >> 1 & 0x7f);
-	int rev = !!(c->attr & A_REVERSE) ^ t->reverse ^ term_selected(t, x, y);
+	if (c->attr & A_FAINT) rf = blend(rf, rb);
+	int sel = term_selected(t, x, y);
+	int rev = !!(c->attr & A_REVERSE) ^ t->reverse ^ (sel && !t->has_selbg);
 	if (rev) { uint32_t tmp = rf; rf = rb; rb = tmp; }
+	if (sel && t->has_selbg) rb = t->selbg;
 	if (c->attr & A_INVISIBLE) rf = rb;
 	*fg = rf; *bg = rb;
 }

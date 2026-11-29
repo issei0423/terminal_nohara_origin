@@ -86,7 +86,8 @@ struct Term {
 	int sel, sx, sy, ex, ey;
 
 	uint32_t pal[256];
-	uint32_t deffg, defbg, curcol;
+	uint32_t deffg, defbg, curcol, selbg;
+	int has_selbg;
 
 	char title[256];
 	int title_changed;
@@ -98,6 +99,7 @@ struct Term {
 Term *term_new(int cols, int rows, int scrollback, TermWriteFn wr, void *ud);
 void term_free(Term *t);
 void term_set_colors(Term *t, const unsigned *c16, unsigned fg, unsigned bg, unsigned cursor);
+void term_set_selection_color(Term *t, uint32_t bg);
 void term_resize(Term *t, int cols, int rows);
 void term_write(Term *t, const char *buf, size_t len);   /* output from the child */
 

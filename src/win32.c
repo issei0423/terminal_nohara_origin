@@ -18,40 +18,177 @@
 #include <wchar.h>
 
 #include "term.h"
-#include "config.h"
 
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
 #endif
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 #define WM_PTY       (WM_APP + 1)
 #define WM_CHILDEXIT (WM_APP + 2)
 #define TIMER_DRAW   1
+#define TIMER_BLINK  2
+#define MAXTABS      32
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
 typedef HRESULT (WINAPI *ResizePC_t)(PCON, COORD);
 typedef void (WINAPI *ClosePC_t)(PCON);
+typedef HRESULT (WINAPI *DwmSetAttr_t)(HWND, DWORD, LPCVOID, DWORD);
 static CreatePC_t pCreatePC;
 static ResizePC_t pResizePC;
 static ClosePC_t pClosePC;
+static DwmSetAttr_t pDwmSet;
+
+/* ---------- settings (nterm.ini) ---------- */
+
+typedef struct {
+	const WCHAR *name;
+	unsigned c[16], fg, bg, cursor, sel, bar;
+} Theme;
+
+static const Theme themes[] = {
+	{ L"dark",
+	  { 0x2a2e38, 0xe5707a, 0x8cc775, 0xe8bf6a, 0x6aa8f0, 0xc58ae8, 0x5cc4c9, 0xc8ccd4,
+	    0x5a6272, 0xf28b94, 0xa3d98d, 0xf2d08a, 0x8cbcf5, 0xd4a6f0, 0x7fd6da, 0xeef0f4 },
+	  0xd6d9e0, 0x1a1c22, 0x8cbcf5, 0x34405a, 0x111216 },
+	{ L"light",
+	  { 0x2e3138, 0xc9373f, 0x3b8a2c, 0x946600, 0x2f6fcf, 0x9446c2, 0x14848a, 0xa9adb5,
+	    0x6b707a, 0xde4a52, 0x4c9e3a, 0xb07d00, 0x4a86e0, 0xa95ed6, 0x1f9ea4, 0xffffff },
+	  0x2e3138, 0xf7f7f5, 0x2f6fcf, 0xc9dcf7, 0xe4e4e1 },
+};
+
+static struct {
+	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH];
+	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
+	unsigned c[16], fg, bg, cursor, sel, bar;
+} cfg;
+static WCHAR inipath[MAX_PATH];
+
+static int parse_color(const WCHAR *s, unsigned *out)
+{
+	if (*s == L'#') s++;
+	if (wcslen(s) != 6) return 0;
+	WCHAR *e;
+	unsigned long v = wcstoul(s, &e, 16);
+	if (*e) return 0;
+	*out = (unsigned)v;
+	return 1;
+}
+
+static int font_exists(const WCHAR *name)
+{
+	LOGFONTW lf;
+	ZeroMemory(&lf, sizeof lf);
+	lf.lfHeight = 16;
+	lf.lfCharSet = DEFAULT_CHARSET;
+	wcsncpy(lf.lfFaceName, name, LF_FACESIZE - 1);
+	HFONT f = CreateFontIndirectW(&lf);
+	HDC dc = CreateCompatibleDC(NULL);
+	HGDIOBJ old = SelectObject(dc, f);
+	WCHAR got[LF_FACESIZE] = L"";
+	GetTextFaceW(dc, LF_FACESIZE, got);
+	SelectObject(dc, old);
+	DeleteDC(dc);
+	DeleteObject(f);
+	return !_wcsicmp(got, name);
+}
+
+static void pick_font(WCHAR *dst, const WCHAR *const *cands)
+{
+	for (; *cands; cands++)
+		if (font_exists(*cands)) { wcsncpy(dst, *cands, LF_FACESIZE - 1); return; }
+	wcsncpy(dst, L"Consolas", LF_FACESIZE - 1);
+}
+
+static void load_settings(void)
+{
+	WCHAR v[256];
+
+	/* nterm.ini next to the exe, otherwise %APPDATA%\nterm\nterm.ini */
+	GetModuleFileNameW(NULL, inipath, MAX_PATH);
+	WCHAR *slash = wcsrchr(inipath, L'\\');
+	if (slash) wcscpy(slash + 1, L"nterm.ini");
+	if (GetFileAttributesW(inipath) == INVALID_FILE_ATTRIBUTES) {
+		DWORD n = GetEnvironmentVariableW(L"APPDATA", inipath, MAX_PATH - 20);
+		if (n && n < MAX_PATH - 20) wcscat(inipath, L"\\nterm\\nterm.ini");
+		else inipath[0] = 0;
+	}
+#define INI_STR(key, def, out, n) GetPrivateProfileStringW(L"nterm", key, def, out, n, inipath)
+#define INI_INT(key, def) (int)GetPrivateProfileIntW(L"nterm", key, def, inipath)
+
+	static const WCHAR *const fonts[] = { L"Cascadia Mono", L"Consolas", L"MS Gothic", NULL };
+	static const WCHAR *const jpfonts[] = { L"BIZ UDGothic", L"Yu Gothic", L"Meiryo", L"MS Gothic", NULL };
+	INI_STR(L"font", L"", cfg.font, LF_FACESIZE);
+	if (!cfg.font[0]) pick_font(cfg.font, fonts);
+	INI_STR(L"font_jp", L"", cfg.jpfont, LF_FACESIZE);
+	if (!cfg.jpfont[0]) pick_font(cfg.jpfont, jpfonts);
+	INI_STR(L"shell", L"", cfg.shell, MAX_PATH);
+	cfg.size = INI_INT(L"size", 12);
+	cfg.pad = INI_INT(L"padding", 8);
+	cfg.opacity = INI_INT(L"opacity", 100);
+	cfg.blink = INI_INT(L"cursor_blink", 1);
+	cfg.cols = INI_INT(L"cols", 100);
+	cfg.rows = INI_INT(L"rows", 30);
+	cfg.scrollback = INI_INT(L"scrollback", 10000);
+	cfg.linespace = INI_INT(L"line_spacing", 2);
+	if (cfg.size < 5 || cfg.size > 72) cfg.size = 12;
+	if (cfg.opacity < 20 || cfg.opacity > 100) cfg.opacity = 100;
+	if (cfg.cols < 10) cfg.cols = 100;
+	if (cfg.rows < 3) cfg.rows = 30;
+	if (cfg.pad < 0 || cfg.pad > 100) cfg.pad = 8;
+	if (cfg.linespace < 0 || cfg.linespace > 20) cfg.linespace = 2;
+
+	INI_STR(L"theme", L"dark", v, 256);
+	const Theme *th = &themes[0];
+	for (size_t i = 0; i < sizeof themes / sizeof *themes; i++)
+		if (!_wcsicmp(v, themes[i].name)) th = &themes[i];
+	memcpy(cfg.c, th->c, sizeof cfg.c);
+	cfg.fg = th->fg; cfg.bg = th->bg; cfg.cursor = th->cursor; cfg.sel = th->sel; cfg.bar = th->bar;
+
+	/* [colors] overrides */
+	static const WCHAR *const names[] = { L"foreground", L"background", L"cursor", L"selection", L"tabbar" };
+	unsigned *slots[] = { &cfg.fg, &cfg.bg, &cfg.cursor, &cfg.sel, &cfg.bar };
+	for (int i = 0; i < 5; i++)
+		if (GetPrivateProfileStringW(L"colors", names[i], L"", v, 256, inipath)) parse_color(v, slots[i]);
+	for (int i = 0; i < 16; i++) {
+		WCHAR key[16];
+		_snwprintf(key, 16, L"color%d", i);
+		key[15] = 0;
+		if (GetPrivateProfileStringW(L"colors", key, L"", v, 256, inipath)) parse_color(v, &cfg.c[i]);
+	}
+#undef INI_STR
+#undef INI_INT
+}
+
+/* ---------- state ---------- */
+
+typedef struct {
+	int id;
+	Term *t;
+	PCON pc;
+	HANDLE pin, pout, proc, rth, wth;
+	CRITICAL_SECTION lock;
+	char *buf;
+	size_t len, cap;
+	int posted;
+} Tab;
+
+static Tab *tabs[MAXTABS];
+static int ntabs, cur, nextid = 1;
+#define T (tabs[cur]->t)
 
 static HWND hwnd;
 static HDC memdc;
 static HBITMAP membmp;
-static HFONT font[2];
-static int cw, ch, ascent, ww, wh, border, dpi = 96;
-static HANDLE reader_thread;
-static Term *T;
-static PCON pcon;
-static HANDLE pin, pout, proc;
-static CRITICAL_SECTION lock;
-static char *rbuf;
-static size_t rlen, rcap;
-static int posted, timer_on, focused = 1, selecting, nclicks;
+static HFONT font[2], jpfont[2], uifont;
+static int cw, ch, ascent, ww, wh, pad, tbh, dpi = 96, fontsize;
+static int timer_on, focused = 1, selecting, nclicks, blink_on = 1, opacity = 100;
 static DWORD lastclick;
 static WCHAR hisur;
-static WCHAR fontname[LF_FACESIZE];
-static int fontsize;
+static uint8_t cov[65536]; /* glyph coverage of the main font: 0 unknown, 1 yes, 2 no */
+static WCHAR *startcmd;
 
 static void fatal(const WCHAR *msg)
 {
@@ -61,68 +198,85 @@ static void fatal(const WCHAR *msg)
 
 static COLORREF cref(uint32_t rgb) { return RGB(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255); }
 
+static void fillrect(int x, int y, int w, int h, uint32_t rgb)
+{
+	RECT r = { x, y, x + w, y + h };
+	SetDCBrushColor(memdc, cref(rgb));
+	FillRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+static Tab *findtab(int id, int *idx)
+{
+	for (int i = 0; i < ntabs; i++)
+		if (tabs[i]->id == id) { if (idx) *idx = i; return tabs[i]; }
+	return NULL;
+}
+
 /* ---------- pty ---------- */
 
 static void ttywrite(void *ud, const char *s, size_t n)
 {
-	(void)ud;
+	Tab *tb = ud;
 	while (n > 0) {
 		DWORD w = 0;
-		if (!WriteFile(pin, s, (DWORD)n, &w, NULL)) return;
+		if (!WriteFile(tb->pin, s, (DWORD)n, &w, NULL)) return;
 		s += w; n -= w;
 	}
+}
+
+static void resetblink(void)
+{
+	blink_on = 1;
+	if (cfg.blink && hwnd) SetTimer(hwnd, TIMER_BLINK, 530, NULL);
 }
 
 static void sendstr(const char *s, size_t n)
 {
 	if (T->scroll) { T->scroll = 0; term_dirty_all(T); }
-	ttywrite(NULL, s, n);
+	resetblink();
+	ttywrite(tabs[cur], s, n);
 }
 
 static DWORD WINAPI reader(LPVOID arg)
 {
-	static char b[65536];
+	Tab *tb = arg;
+	char *b = malloc(65536);
 	DWORD n;
-	(void)arg;
-	while (ReadFile(pout, b, sizeof b, &n, NULL) && n) {
-		EnterCriticalSection(&lock);
-		if (rlen + n > rcap) {
-			rcap = (rlen + n) * 2;
-			rbuf = realloc(rbuf, rcap);
+	while (b && ReadFile(tb->pout, b, 65536, &n, NULL) && n) {
+		EnterCriticalSection(&tb->lock);
+		if (tb->len + n > tb->cap) {
+			tb->cap = (tb->len + n) * 2;
+			tb->buf = realloc(tb->buf, tb->cap);
 		}
-		memcpy(rbuf + rlen, b, n);
-		rlen += n;
-		int post = !posted;
-		posted = 1;
-		LeaveCriticalSection(&lock);
-		if (post) PostMessageW(hwnd, WM_PTY, 0, 0);
+		memcpy(tb->buf + tb->len, b, n);
+		tb->len += n;
+		int post = !tb->posted;
+		tb->posted = 1;
+		LeaveCriticalSection(&tb->lock);
+		if (post) PostMessageW(hwnd, WM_PTY, (WPARAM)tb->id, 0);
 	}
+	free(b);
 	return 0;
 }
 
 static DWORD WINAPI waiter(LPVOID arg)
 {
-	(void)arg;
-	WaitForSingleObject(proc, INFINITE);
-	PostMessageW(hwnd, WM_CHILDEXIT, 0, 0);
+	Tab *tb = arg;
+	WaitForSingleObject(tb->proc, INFINITE);
+	PostMessageW(hwnd, WM_CHILDEXIT, (WPARAM)tb->id, 0);
 	return 0;
 }
 
-static void spawn(WCHAR *cmdline)
+static int spawn(Tab *tb, const WCHAR *cmd)
 {
 	HANDLE inR, inW, outR, outW;
-	HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-	pCreatePC = (CreatePC_t)(void *)GetProcAddress(k32, "CreatePseudoConsole");
-	pResizePC = (ResizePC_t)(void *)GetProcAddress(k32, "ResizePseudoConsole");
-	pClosePC = (ClosePC_t)(void *)GetProcAddress(k32, "ClosePseudoConsole");
-	if (!pCreatePC || !pResizePC || !pClosePC) fatal(L"ConPTY is not available (Windows 10 1809+ required).");
-
-	if (!CreatePipe(&inR, &inW, NULL, 0) || !CreatePipe(&outR, &outW, NULL, 0)) fatal(L"CreatePipe failed");
-	COORD sz = { (SHORT)T->cols, (SHORT)T->rows };
-	if (FAILED(pCreatePC(sz, inR, outW, 0, &pcon))) fatal(L"CreatePseudoConsole failed");
+	if (!CreatePipe(&inR, &inW, NULL, 0)) return 0;
+	if (!CreatePipe(&outR, &outW, NULL, 0)) { CloseHandle(inR); CloseHandle(inW); return 0; }
+	COORD sz = { (SHORT)tb->t->cols, (SHORT)tb->t->rows };
+	if (FAILED(pCreatePC(sz, inR, outW, 0, &tb->pc))) return 0;
 	CloseHandle(inR);
 	CloseHandle(outW);
-	pin = inW; pout = outR;
+	tb->pin = inW; tb->pout = outR;
 
 	STARTUPINFOEXW si;
 	PROCESS_INFORMATION pi;
@@ -133,38 +287,61 @@ static void spawn(WCHAR *cmdline)
 	si.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, asz);
 	if (!si.lpAttributeList || !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &asz) ||
 	    !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-	                               pcon, sizeof pcon, NULL, NULL))
-		fatal(L"cannot set up process attributes");
-	SetEnvironmentVariableW(L"TERM", L"xterm-256color");
-	SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
-	if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
-	                    NULL, NULL, &si.StartupInfo, &pi)) {
-		WCHAR msg[600];
-		_snwprintf(msg, 600, L"cannot start: %ls", cmdline);
-		msg[599] = 0;
-		fatal(msg);
-	}
+	                               tb->pc, sizeof tb->pc, NULL, NULL))
+		return 0;
+	WCHAR *line = _wcsdup(cmd); /* CreateProcessW may modify it */
+	BOOL ok = CreateProcessW(NULL, line, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
+	                         NULL, NULL, &si.StartupInfo, &pi);
+	free(line);
 	DeleteProcThreadAttributeList(si.lpAttributeList);
 	HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
+	if (!ok) {
+		pClosePC(tb->pc);
+		CloseHandle(tb->pin); CloseHandle(tb->pout);
+		return 0;
+	}
 	CloseHandle(pi.hThread);
-	proc = pi.hProcess;
-	reader_thread = CreateThread(NULL, 0, reader, NULL, 0, NULL);
-	CloseHandle(CreateThread(NULL, 0, waiter, NULL, 0, NULL));
+	tb->proc = pi.hProcess;
+	tb->rth = CreateThread(NULL, 0, reader, tb, 0, NULL);
+	tb->wth = CreateThread(NULL, 0, waiter, tb, 0, NULL);
+	return 1;
 }
 
-/* ---------- drawing ---------- */
+static void drain(Tab *tb)
+{
+	char *data;
+	size_t n;
+	EnterCriticalSection(&tb->lock);
+	data = tb->buf; n = tb->len;
+	tb->buf = NULL; tb->len = tb->cap = 0; tb->posted = 0;
+	LeaveCriticalSection(&tb->lock);
+	if (n) term_write(tb->t, data, n);
+	free(data);
+}
+
+/* ---------- fonts ---------- */
+
+static HFONT mkfont(const WCHAR *name, int px, int bold)
+{
+	return CreateFontW(-px, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+	                   OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, name);
+}
 
 static void loadfonts(void)
 {
-	int h = -MulDiv(fontsize, dpi, 72);
-	border = MulDiv(cfg_border, dpi, 96);
+	int px = MulDiv(fontsize, dpi, 72);
 	for (int i = 0; i < 2; i++) {
 		if (font[i]) DeleteObject(font[i]);
-		font[i] = CreateFontW(h, 0, 0, 0, i ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-		                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-		                      FIXED_PITCH | FF_MODERN, fontname);
-		if (!font[i]) fatal(L"cannot create font");
+		if (jpfont[i]) DeleteObject(jpfont[i]);
+		font[i] = mkfont(cfg.font, px, i);
+		jpfont[i] = mkfont(cfg.jpfont, px, i);
+		if (!font[i] || !jpfont[i]) fatal(L"cannot create font");
 	}
+	if (uifont) DeleteObject(uifont);
+	uifont = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+	                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+	memset(cov, 0, sizeof cov);
+
 	HDC tmp = CreateCompatibleDC(NULL);
 	HGDIOBJ old = SelectObject(tmp, font[0]);
 	TEXTMETRICW tm;
@@ -173,9 +350,55 @@ static void loadfonts(void)
 	GetTextExtentPoint32W(tmp, L"0", 1, &s);
 	SelectObject(tmp, old);
 	DeleteDC(tmp);
+	int ls = MulDiv(cfg.linespace, dpi, 96);
 	cw = s.cx > 0 ? s.cx : tm.tmAveCharWidth;
-	ch = tm.tmHeight;
-	ascent = tm.tmAscent;
+	ch = tm.tmHeight + ls;
+	ascent = tm.tmAscent + ls / 2;
+	pad = MulDiv(cfg.pad, dpi, 96);
+}
+
+static int has_glyph(uint32_t cp)
+{
+	if (cp >= 0x10000) return 0;
+	if (cp < 0x80) return 1;
+	if (!cov[cp]) {
+		WCHAR c = (WCHAR)cp;
+		WORD gi = 0xffff;
+		SelectObject(memdc, font[0]);
+		GetGlyphIndicesW(memdc, &c, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS);
+		cov[cp] = gi == 0xffff ? 2 : 1;
+	}
+	return cov[cp] == 1;
+}
+
+static int towide(uint32_t cp, WCHAR *w)
+{
+	if (cp >= 0x10000) {
+		cp -= 0x10000;
+		w[0] = (WCHAR)(0xd800 + (cp >> 10));
+		w[1] = (WCHAR)(0xdc00 + (cp & 0x3ff));
+		return 2;
+	}
+	w[0] = (WCHAR)cp;
+	return 1;
+}
+
+/* ---------- drawing ---------- */
+
+static int gx(int x) { return pad + x * cw; }
+static int gy(int y) { return tbh + pad + y * ch; }
+
+static void drawglyph(uint32_t cp, int x, int y, int cells, int bold, uint32_t fg)
+{
+	WCHAR w[2];
+	int n = towide(cp, w), px = gx(x);
+	SelectObject(memdc, has_glyph(cp) ? font[bold] : jpfont[bold]);
+	SetTextColor(memdc, cref(fg));
+	if (cells == 2) { /* center wide glyphs in their two cells */
+		SIZE s;
+		if (GetTextExtentPoint32W(memdc, w, n, &s) && s.cx < 2 * cw) px += (2 * cw - s.cx) / 2;
+	}
+	ExtTextOutW(memdc, px, gy(y) + ascent, 0, NULL, w, n, NULL);
 }
 
 static void drawrow(int y)
@@ -184,7 +407,7 @@ static void drawrow(int y)
 	static WCHAR *wb;
 	static INT *dx;
 	static int cap;
-	int n, cols = T->cols, py = border + y * ch;
+	int n, cols = T->cols, py = gy(y);
 	const Cell *l = term_line(T, y, &n);
 	Cell blankc = { ' ', COL_DEFFG, COL_DEFBG, 0 };
 
@@ -192,100 +415,134 @@ static void drawrow(int y)
 		cap = cols;
 		fgs = realloc(fgs, cap * sizeof *fgs);
 		bgs = realloc(bgs, cap * sizeof *bgs);
-		wb = realloc(wb, cap * 2 * sizeof *wb);
-		dx = realloc(dx, cap * 2 * sizeof *dx);
+		wb = realloc(wb, cap * sizeof *wb);
+		dx = realloc(dx, cap * sizeof *dx);
 		if (!fgs || !bgs || !wb || !dx) fatal(L"out of memory");
 	}
 	for (int x = 0; x < cols; x++)
 		term_cell_colors(T, x < n ? &l[x] : &blankc, x, y, &fgs[x], &bgs[x]);
 
-	HBRUSH br = (HBRUSH)GetStockObject(DC_BRUSH);
+	/* the side padding takes the default background */
+	fillrect(0, py, pad, ch, cfg.bg);
+	fillrect(gx(cols), py, ww - gx(cols), ch, cfg.bg);
 	for (int x = 0; x < cols;) {
 		int e = x + 1;
 		while (e < cols && bgs[e] == bgs[x]) e++;
-		RECT r = { border + x * cw, py, border + e * cw, py + ch };
-		SetDCBrushColor(memdc, cref(bgs[x]));
-		FillRect(memdc, &r, br);
+		fillrect(gx(x), py, (e - x) * cw, ch, bgs[x]);
 		x = e;
 	}
 
-	/* text runs of equal color and weight */
+	/* narrow glyphs of the main font are batched; wide and fallback glyphs drawn one by one */
 	for (int x = 0; x < cols && x < n;) {
 		const Cell *c = &l[x];
 		if (c->attr & (A_WDUMMY | A_INVISIBLE) || c->cp == ' ' || c->cp == 0) { x++; continue; }
-		int bold = !!(c->attr & A_BOLD), start = x, k = 0;
+		int bold = !!(c->attr & A_BOLD);
+		if ((c->attr & A_WIDE) || !has_glyph(c->cp)) {
+			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, bold, fgs[x]);
+			x++;
+			continue;
+		}
+		int start = x, k = 0;
 		uint32_t fg = fgs[x];
 		while (x < cols && x < n) {
 			const Cell *d = &l[x];
-			if (d->attr & A_WDUMMY) { x++; continue; }
-			if (fgs[x] != fg || !!(d->attr & A_BOLD) != bold) break;
-			int adv = d->attr & A_WIDE ? 2 * cw : cw;
-			uint32_t cp = (d->cp && !(d->attr & A_INVISIBLE)) ? d->cp : ' ';
-			if (cp >= 0x10000) {
-				cp -= 0x10000;
-				wb[k] = 0xd800 + (cp >> 10); dx[k++] = adv;
-				wb[k] = 0xdc00 + (cp & 0x3ff); dx[k++] = 0;
-			} else {
-				wb[k] = (WCHAR)cp; dx[k++] = adv;
-			}
+			if (fgs[x] != fg || !!(d->attr & A_BOLD) != bold || (d->attr & (A_WIDE | A_WDUMMY | A_INVISIBLE)))
+				break;
+			uint32_t cp = d->cp ? d->cp : ' ';
+			if (!has_glyph(cp)) break;
+			wb[k] = (WCHAR)cp; dx[k++] = cw;
 			x++;
 		}
 		SelectObject(memdc, font[bold]);
 		SetTextColor(memdc, cref(fg));
-		ExtTextOutW(memdc, border + start * cw, py, 0, NULL, wb, k, dx);
+		ExtTextOutW(memdc, gx(start), py + ascent, 0, NULL, wb, k, dx);
 	}
 
-	HBRUSH lb = (HBRUSH)GetStockObject(DC_BRUSH);
+	int th = dpi >= 144 ? 2 : 1;
 	for (int x = 0; x < n && x < cols; x++) {
 		if (!(l[x].attr & (A_UNDERLINE | A_STRUCK))) continue;
 		int w = l[x].attr & A_WIDE ? 2 * cw : cw;
-		SetDCBrushColor(memdc, cref(fgs[x]));
-		if (l[x].attr & A_UNDERLINE) {
-			RECT r = { border + x * cw, py + ascent + 1, border + x * cw + w, py + ascent + 2 };
-			FillRect(memdc, &r, lb);
-		}
-		if (l[x].attr & A_STRUCK) {
-			RECT r = { border + x * cw, py + ascent * 2 / 3, border + x * cw + w, py + ascent * 2 / 3 + 1 };
-			FillRect(memdc, &r, lb);
-		}
+		if (l[x].attr & A_UNDERLINE) fillrect(gx(x), py + ascent + th + 1, w, th, fgs[x]);
+		if (l[x].attr & A_STRUCK) fillrect(gx(x), py + ascent * 2 / 3, w, th, fgs[x]);
 	}
 }
 
-static int lastcx = -1, lastcy = -1;
+static int lastcy = -1;
 
 static void drawcursor(void)
 {
 	if (!term_cursor_visible(T)) return;
-	int x = T->cx, y = T->cy, px = border + x * cw, py = border + y * ch;
+	int x = T->cx, y = T->cy, px = gx(x), py = gy(y);
 	const Cell *c = &T->line[y][x];
-	int w = c->attr & A_WIDE ? 2 * cw : cw;
-	HBRUSH br = (HBRUSH)GetStockObject(DC_BRUSH);
-	SetDCBrushColor(memdc, cref(T->curcol));
-	RECT r = { px, py, px + w, py + ch };
+	int w = c->attr & A_WIDE ? 2 * cw : cw, th = MulDiv(2, dpi, 96);
 	if (!focused) {
-		FrameRect(memdc, &r, br);
-	} else if (T->cursorshape == CUR_BAR) {
-		r.right = px + 2; FillRect(memdc, &r, br);
-	} else if (T->cursorshape == CUR_UNDERLINE) {
-		r.top = py + ch - 2; FillRect(memdc, &r, br);
-	} else {
-		FillRect(memdc, &r, br);
-		if (c->cp != ' ' && c->cp && !(c->attr & A_WDUMMY)) {
-			WCHAR s[2];
-			int k = 1;
-			uint32_t cp = c->cp;
-			if (cp >= 0x10000) { cp -= 0x10000; s[0] = 0xd800 + (cp >> 10); s[1] = 0xdc00 + (cp & 0x3ff); k = 2; }
-			else s[0] = (WCHAR)cp;
-			SelectObject(memdc, font[!!(c->attr & A_BOLD)]);
-			SetTextColor(memdc, cref(term_rgb(T, COL_DEFBG)));
-			ExtTextOutW(memdc, px, py, 0, NULL, s, k, NULL);
-		}
+		RECT r = { px, py, px + w, py + ch };
+		SetDCBrushColor(memdc, cref(T->curcol));
+		FrameRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+		return;
 	}
+	if (cfg.blink && !blink_on) return;
+	if (T->cursorshape == CUR_BAR) {
+		fillrect(px, py, th, ch, T->curcol);
+	} else if (T->cursorshape == CUR_UNDERLINE) {
+		fillrect(px, py + ch - th, w, th, T->curcol);
+	} else {
+		fillrect(px, py, w, ch, T->curcol);
+		if (c->cp != ' ' && c->cp && !(c->attr & A_WDUMMY))
+			drawglyph(c->cp, x, y, c->attr & A_WIDE ? 2 : 1, !!(c->attr & A_BOLD), term_rgb(T, COL_DEFBG));
+	}
+}
+
+static void tabtitle(Tab *tb, int i, WCHAR *out, int n)
+{
+	if (!tb->t->title[0] || !MultiByteToWideChar(CP_UTF8, 0, tb->t->title, -1, out, n))
+		_snwprintf(out, n, L"%d", i + 1);
+	out[n - 1] = 0;
+}
+
+static int tabwidth(void)
+{
+	int w = (ww - tbh) / (ntabs ? ntabs : 1), maxw = MulDiv(220, dpi, 96);
+	return w > maxw ? maxw : w;
+}
+
+static void drawtabbar(void)
+{
+	if (!tbh) return;
+	fillrect(0, 0, ww, tbh, cfg.bar);
+	int tw = tabwidth(), gap = MulDiv(6, dpi, 96);
+	SelectObject(memdc, uifont);
+	SetTextAlign(memdc, TA_LEFT | TA_TOP);
+	for (int i = 0; i < ntabs; i++) {
+		RECT r = { i * tw, 0, (i + 1) * tw, tbh };
+		if (i == cur) {
+			fillrect(r.left, 0, tw, tbh, cfg.bg);
+			fillrect(r.left, 0, tw, MulDiv(2, dpi, 96), cfg.cursor); /* accent line */
+		} else if (i > 0 && i - 1 != cur) {
+			fillrect(r.left, gap, 1, tbh - 2 * gap, cfg.c[8]);
+		}
+		WCHAR t[128];
+		tabtitle(tabs[i], i, t, 128);
+		SetTextColor(memdc, cref(i == cur ? cfg.fg : cfg.c[8]));
+		r.left += 2 * gap; r.right -= gap;
+		DrawTextW(memdc, t, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+	}
+	RECT pr = { ntabs * tw, 0, ntabs * tw + tbh, tbh };
+	SetTextColor(memdc, cref(cfg.c[8]));
+	DrawTextW(memdc, L"+", 1, &pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+}
+
+static void settitle(void)
+{
+	WCHAR t[300];
+	if (T->title[0] && MultiByteToWideChar(CP_UTF8, 0, T->title, -1, t, 300)) SetWindowTextW(hwnd, t);
+	else SetWindowTextW(hwnd, L"nterm");
 }
 
 static void render(void)
 {
-	if (!memdc) return;
+	if (!memdc || !ntabs) return;
 	if (lastcy >= 0 && lastcy < T->rows) T->dirty[lastcy] = 1;
 	T->dirty[T->cy] = 1;
 	for (int y = 0; y < T->rows; y++) {
@@ -294,18 +551,17 @@ static void render(void)
 		T->dirty[y] = 0;
 	}
 	drawcursor();
-	lastcx = T->cx; lastcy = T->cy;
-	if (T->title_changed) {
-		WCHAR wt[256];
-		if (MultiByteToWideChar(CP_UTF8, 0, T->title, -1, wt, 256)) SetWindowTextW(hwnd, wt);
-		T->title_changed = 0;
-	}
+	lastcy = T->cy;
+	int titles = 0;
+	for (int i = 0; i < ntabs; i++)
+		if (tabs[i]->t->title_changed) { tabs[i]->t->title_changed = 0; titles = 1; }
+	if (titles) { settitle(); drawtabbar(); }
 	InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void schedule(void)
 {
-	if (!timer_on) { SetTimer(hwnd, TIMER_DRAW, 5, NULL); timer_on = 1; }
+	if (!timer_on) { SetTimer(hwnd, TIMER_DRAW, 4, NULL); timer_on = 1; }
 }
 
 static void makebuffer(void)
@@ -314,28 +570,48 @@ static void makebuffer(void)
 	if (!memdc) {
 		memdc = CreateCompatibleDC(dc);
 		SetBkMode(memdc, TRANSPARENT);
+		SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 	}
 	HBITMAP nb = CreateCompatibleBitmap(dc, ww > 0 ? ww : 1, wh > 0 ? wh : 1);
 	ReleaseDC(hwnd, dc);
 	SelectObject(memdc, nb);
 	if (membmp) DeleteObject(membmp);
 	membmp = nb;
-	RECT r = { 0, 0, ww, wh };
-	SetDCBrushColor(memdc, cref(term_rgb(T, COL_DEFBG)));
-	FillRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+	fillrect(0, 0, ww, wh, cfg.bg);
 }
 
-/* recompute the grid from the window size (after a resize or a font change) */
+static void style_titlebar(void)
+{
+	if (!pDwmSet) return;
+	unsigned bg = cfg.bg;
+	BOOL dark = ((bg >> 16 & 255) * 299 + (bg >> 8 & 255) * 587 + (bg & 255) * 114) / 1000 < 128;
+	COLORREF cap = cref(tbh ? cfg.bar : cfg.bg), txt = cref(cfg.fg);
+	pDwmSet(hwnd, 20, &dark, sizeof dark); /* DWMWA_USE_IMMERSIVE_DARK_MODE */
+	pDwmSet(hwnd, 35, &cap, sizeof cap);   /* DWMWA_CAPTION_COLOR (Windows 11) */
+	pDwmSet(hwnd, 36, &txt, sizeof txt);   /* DWMWA_TEXT_COLOR (Windows 11) */
+}
+
+/* recompute the grid from the window size (after a resize, font or tab bar change) */
 static void relayout(void)
 {
+	if (ww <= 0 || wh <= 0) return;
+	int otbh = tbh;
+	tbh = ntabs > 1 ? MulDiv(32, dpi, 96) : 0;
+	if (tbh != otbh) style_titlebar();
 	makebuffer();
-	int cols = (ww - 2 * border) / cw, rows = (wh - 2 * border) / ch;
-	term_resize(T, cols < 2 ? 2 : cols, rows < 1 ? 1 : rows);
-	term_dirty_all(T);
-	if (pcon) {
-		COORD sz = { (SHORT)T->cols, (SHORT)T->rows };
-		pResizePC(pcon, sz);
+	int cols = (ww - 2 * pad) / cw, rows = (wh - tbh - 2 * pad) / ch;
+	if (cols < 2) cols = 2;
+	if (rows < 1) rows = 1;
+	for (int i = 0; i < ntabs; i++) {
+		term_resize(tabs[i]->t, cols, rows);
+		term_dirty_all(tabs[i]->t);
+		if (tabs[i]->pc) {
+			COORD sz = { (SHORT)cols, (SHORT)rows };
+			pResizePC(tabs[i]->pc, sz);
+		}
 	}
+	lastcy = -1;
+	drawtabbar();
 	render();
 }
 
@@ -354,16 +630,41 @@ static void setfontsize(int pt)
 	relayout();
 }
 
+static void setopacity(int pct)
+{
+	opacity = pct < 20 ? 20 : pct > 100 ? 100 : pct;
+	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+	if (opacity < 100) {
+		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+		SetLayeredWindowAttributes(hwnd, 0, (BYTE)(opacity * 255 / 100), LWA_ALPHA);
+	} else if (ex & WS_EX_LAYERED) {
+		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+	}
+}
+
+static void switchtab(int i)
+{
+	if (i < 0 || i >= ntabs || i == cur) return;
+	term_sel_clear(T);
+	selecting = 0;
+	cur = i;
+	term_dirty_all(T);
+	lastcy = -1;
+	settitle();
+	drawtabbar();
+	render();
+}
+
 /* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test) */
-static void dumpscreen(void)
+static void dumpscreen(Term *t)
 {
 	WCHAR path[MAX_PATH];
 	if (!GetEnvironmentVariableW(L"NTERM_DUMP", path, MAX_PATH)) return;
 	FILE *f = _wfopen(path, L"wb");
 	if (!f) return;
-	for (int y = 0; y < T->rows; y++) {
+	for (int y = 0; y < t->rows; y++) {
 		int n;
-		const Cell *l = term_line(T, y, &n);
+		const Cell *l = term_line(t, y, &n);
 		while (n > 0 && (l[n - 1].cp == ' ' || l[n - 1].cp == 0)) n--;
 		for (int x = 0; x < n; x++) {
 			char b[4];
@@ -375,6 +676,57 @@ static void dumpscreen(void)
 	fclose(f);
 }
 
+/* ---------- tabs ---------- */
+
+static int newtab(void)
+{
+	if (ntabs >= MAXTABS) return 0;
+	int cols = ntabs ? T->cols : cfg.cols, rows = ntabs ? T->rows : cfg.rows;
+	Tab *tb = calloc(1, sizeof *tb);
+	if (!tb) return 0;
+	tb->id = nextid++;
+	InitializeCriticalSection(&tb->lock);
+	tb->t = term_new(cols, rows, cfg.scrollback, ttywrite, tb);
+	if (!tb->t) { free(tb); return 0; }
+	term_set_colors(tb->t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
+	term_set_selection_color(tb->t, cfg.sel);
+	if (!spawn(tb, startcmd)) {
+		term_free(tb->t);
+		DeleteCriticalSection(&tb->lock);
+		free(tb);
+		return 0;
+	}
+	if (ntabs) term_sel_clear(T);
+	tabs[ntabs++] = tb;
+	cur = ntabs - 1;
+	settitle();
+	relayout();
+	return 1;
+}
+
+static void closetab(int i)
+{
+	Tab *tb = tabs[i];
+	TerminateProcess(tb->proc, 0);
+	if (tb->pc) pClosePC(tb->pc);
+	HANDLE th[2] = { tb->rth, tb->wth };
+	WaitForMultipleObjects(2, th, TRUE, 3000);
+	CloseHandle(tb->rth); CloseHandle(tb->wth); CloseHandle(tb->proc);
+	CloseHandle(tb->pin); CloseHandle(tb->pout);
+	DeleteCriticalSection(&tb->lock);
+	term_free(tb->t);
+	free(tb->buf);
+	free(tb);
+	memmove(&tabs[i], &tabs[i + 1], (ntabs - i - 1) * sizeof *tabs);
+	ntabs--;
+	if (!ntabs) { DestroyWindow(hwnd); return; }
+	if (cur > i || cur >= ntabs) cur--;
+	if (cur < 0) cur = 0;
+	selecting = 0;
+	settitle();
+	relayout();
+}
+
 /* ---------- clipboard ---------- */
 
 static void copy_sel(void)
@@ -382,7 +734,6 @@ static void copy_sel(void)
 	char *s = term_sel_text(T);
 	if (!s) return;
 	int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-	/* worst case every \n becomes \r\n */
 	HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * 2 * sizeof(WCHAR));
 	if (g) {
 		WCHAR *w = GlobalLock(g), *tmp = malloc((size_t)n * sizeof(WCHAR));
@@ -417,12 +768,43 @@ static void paste_clip(void)
 		char *s = malloc(n > 0 ? n : 1);
 		if (s && n > 0) {
 			WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+			resetblink();
 			term_paste(T, s, strlen(s));
 		}
 		free(s);
 		GlobalUnlock(h);
 	}
 	CloseClipboard();
+}
+
+/* Ctrl+click: open the http(s) URL under the mouse */
+static void open_url(int x, int y)
+{
+	static char line[1024];
+	static int pos[1024];
+	int n, k = 0;
+	const Cell *l = term_line(T, y, &n);
+	for (int i = 0; i < n && k < 1023; i++) {
+		if (l[i].attr & A_WDUMMY) continue;
+		uint32_t c = l[i].cp;
+		line[k] = (c > ' ' && c < 127) ? (char)c : ' ';
+		pos[k++] = i;
+	}
+	line[k] = 0;
+	for (char *p = line; (p = strstr(p, "http")) != NULL; p++) {
+		if (strncmp(p, "http://", 7) && strncmp(p, "https://", 8)) continue;
+		int a = (int)(p - line), b = a;
+		while (b < k && line[b] != ' ' && !strchr("\"'<>`", line[b])) b++;
+		while (b > a && strchr(".,;:)]}", line[b - 1])) b--;
+		if (b > a && x >= pos[a] && x <= pos[b - 1]) {
+			WCHAR url[1024];
+			int m = 0;
+			for (int i = a; i < b; i++) url[m++] = (WCHAR)line[i];
+			url[m] = 0;
+			ShellExecuteW(hwnd, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+			return;
+		}
+	}
 }
 
 /* ---------- input ---------- */
@@ -437,10 +819,24 @@ static int kmods(void)
 static int keydown(WPARAM vk)
 {
 	int mods = kmods(), k = 0;
+	if (!ntabs) return 0;
 	if (vk == VK_F4 && mods == TM_ALT) return 0; /* let Alt+F4 close the window */
-	if ((mods & (TM_CTRL | TM_SHIFT)) == (TM_CTRL | TM_SHIFT) && !(mods & TM_ALT)) {
-		if (vk == 'C') { copy_sel(); return 1; }
-		if (vk == 'V') { paste_clip(); return 1; }
+	if (mods == (TM_CTRL | TM_SHIFT)) {
+		switch (vk) {
+		case 'C': copy_sel(); return 1;
+		case 'V': paste_clip(); return 1;
+		case 'T': newtab(); return 1;
+		case 'W': closetab(cur); return 1;
+		case VK_TAB: switchtab((cur + ntabs - 1) % ntabs); return 1;
+		}
+	}
+	if (mods == TM_CTRL) {
+		switch (vk) {
+		case VK_TAB: switchtab((cur + 1) % ntabs); return 1;
+		case VK_OEM_PLUS: case VK_ADD: setfontsize(fontsize + 1); return 1;
+		case VK_OEM_MINUS: case VK_SUBTRACT: setfontsize(fontsize - 1); return 1;
+		case '0': case VK_NUMPAD0: setfontsize(cfg.size); return 1;
+		}
 	}
 	if (mods == TM_SHIFT) {
 		if (vk == VK_PRIOR) { term_scroll_view(T, T->rows - 1); schedule(); return 1; }
@@ -461,7 +857,7 @@ static int keydown(WPARAM vk)
 	default:
 		if (vk >= VK_F1 && vk <= VK_F12) k = TK_F1 + (int)(vk - VK_F1);
 	}
-	if (k) { term_key(T, k, mods); return 1; }
+	if (k) { resetblink(); term_key(T, k, mods); return 1; }
 	if (vk == VK_BACK) {
 		char s[2] = { '\033', mods & TM_CTRL ? '\b' : 0x7f };
 		if (mods & TM_ALT) sendstr(s, 2); else sendstr(s + 1, 1);
@@ -476,6 +872,7 @@ static void charin(WCHAR c, int alt)
 {
 	char b[8];
 	uint32_t cp = c;
+	if (!ntabs) return;
 	if (c >= 0xd800 && c <= 0xdbff) { hisur = c; return; }
 	if (c >= 0xdc00 && c <= 0xdfff) {
 		if (!hisur) return;
@@ -488,10 +885,25 @@ static void charin(WCHAR c, int alt)
 	sendstr(b, n);
 }
 
+static void tabbar_click(UINT msg, int px)
+{
+	int tw = tabwidth(), i = px / tw;
+	if (i >= ntabs) {
+		if (msg == WM_LBUTTONDOWN && px < ntabs * tw + tbh) newtab();
+		return;
+	}
+	if (msg == WM_LBUTTONDOWN) switchtab(i);
+	else if (msg == WM_MBUTTONDOWN) closetab(i);
+}
+
 static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 {
 	int px = (short)LOWORD(lp), py = (short)HIWORD(lp);
-	int x = px < border ? 0 : (px - border) / cw, y = py < border ? 0 : (py - border) / ch;
+	if (py < tbh && !selecting && (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN)) {
+		tabbar_click(msg, px);
+		return;
+	}
+	int x = px < pad ? 0 : (px - pad) / cw, y = py < tbh + pad ? 0 : (py - tbh - pad) / ch;
 	int mods = (wp & MK_SHIFT ? TM_SHIFT : 0) | (wp & MK_CONTROL ? TM_CTRL : 0) |
 	           (GetKeyState(VK_MENU) < 0 ? TM_ALT : 0);
 	int b = -1, press = 0;
@@ -510,6 +922,7 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 		return;
 	}
 	if (press) SetCapture(hwnd); else ReleaseCapture();
+	if (b == 0 && press && mods == TM_CTRL) { open_url(x, y); return; }
 	if (term_mouse(T, press ? ME_PRESS : ME_RELEASE, b, x, y, mods)) return;
 
 	if (b == 0 && press) {
@@ -523,7 +936,7 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 	} else if (b == 0 && !press && selecting) {
 		selecting = 0;
 		if (nclicks == 1 && T->sx == T->ex && T->sy == T->ey) term_sel_clear(T);
-		else copy_sel(); /* copy on select, like PuTTY */
+		else copy_sel(); /* copy on select */
 	} else if ((b == 1 || b == 2) && press) {
 		paste_clip();
 	}
@@ -536,61 +949,49 @@ static void ime_position(void)
 	if (!imc) return;
 	COMPOSITIONFORM cf;
 	cf.dwStyle = CFS_POINT;
-	cf.ptCurrentPos.x = border + T->cx * cw;
-	cf.ptCurrentPos.y = border + T->cy * ch;
+	cf.ptCurrentPos.x = gx(T->cx);
+	cf.ptCurrentPos.y = gy(T->cy);
 	ImmSetCompositionWindow(imc, &cf);
 	LOGFONTW lf;
-	if (GetObjectW(font[0], sizeof lf, &lf)) ImmSetCompositionFontW(imc, &lf);
+	if (GetObjectW(jpfont[0], sizeof lf, &lf)) ImmSetCompositionFontW(imc, &lf);
 	ImmReleaseContext(hwnd, imc);
-}
-
-static void drain(void)
-{
-	char *data;
-	size_t n;
-	EnterCriticalSection(&lock);
-	data = rbuf; n = rlen;
-	rbuf = NULL; rlen = rcap = 0; posted = 0;
-	LeaveCriticalSection(&lock);
-	if (n) term_write(T, data, n);
-	free(data);
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+	if (!hwnd) hwnd = h;
 	switch (msg) {
-	case WM_PTY:
-		drain();
-		schedule();
+	case WM_PTY: {
+		Tab *tb = findtab((int)wp, NULL);
+		if (tb) { drain(tb); schedule(); }
 		return 0;
+	}
 	case WM_TIMER:
 		if (wp == TIMER_DRAW) { KillTimer(h, TIMER_DRAW); timer_on = 0; render(); }
+		else if (wp == TIMER_BLINK && ntabs) {
+			blink_on = !blink_on;
+			T->dirty[T->cy] = 1;
+			render();
+		}
 		return 0;
-	case WM_CHILDEXIT:
+	case WM_CHILDEXIT: {
+		int i;
+		Tab *tb = findtab((int)wp, &i);
+		if (!tb) return 0;
 		/* closing the pseudo console flushes its last output; let the reader drain it */
-		if (pcon) { pClosePC(pcon); pcon = NULL; }
-		if (reader_thread) WaitForSingleObject(reader_thread, 3000);
-		drain();
-		dumpscreen();
-		DestroyWindow(h);
-		return 0;
-	case 0x02E0: { /* WM_DPICHANGED */
-		RECT *r = (RECT *)lp;
-		dpi = HIWORD(wp);
-		loadfonts();
-		ww = wh = -1; /* force relayout from the WM_SIZE that follows */
-		SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
-		             SWP_NOZORDER | SWP_NOACTIVATE);
-		RECT cr;
-		GetClientRect(h, &cr);
-		resize(cr.right, cr.bottom);
+		if (tb->pc) { pClosePC(tb->pc); tb->pc = NULL; }
+		WaitForSingleObject(tb->rth, 3000);
+		drain(tb);
+		if (ntabs == 1) dumpscreen(tb->t);
+		closetab(i);
 		return 0;
 	}
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
 		HDC dc = BeginPaint(h, &ps);
-		BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
-		       ps.rcPaint.bottom - ps.rcPaint.top, memdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+		if (memdc)
+			BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+			       ps.rcPaint.bottom - ps.rcPaint.top, memdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
 		EndPaint(h, &ps);
 		return 0;
 	}
@@ -599,32 +1000,58 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_SIZE:
 		if (wp != SIZE_MINIMIZED) resize(LOWORD(lp), HIWORD(lp));
 		return 0;
-	case WM_SETFOCUS: focused = 1; term_focus(T, 1); schedule(); return 0;
-	case WM_KILLFOCUS: focused = 0; term_focus(T, 0); schedule(); return 0;
+	case WM_DPICHANGED: {
+		RECT *r = (RECT *)lp;
+		dpi = HIWORD(wp);
+		loadfonts();
+		ww = wh = -1; /* force a relayout from the WM_SIZE that follows */
+		SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
+		             SWP_NOZORDER | SWP_NOACTIVATE);
+		RECT cr;
+		GetClientRect(h, &cr);
+		resize(cr.right, cr.bottom);
+		return 0;
+	}
+	case WM_SETFOCUS: focused = 1; resetblink(); if (ntabs) { term_focus(T, 1); schedule(); } return 0;
+	case WM_KILLFOCUS: focused = 0; if (ntabs) { term_focus(T, 0); schedule(); } return 0;
 	case WM_CHAR: charin((WCHAR)wp, 0); return 0;
 	case WM_SYSCHAR: charin((WCHAR)wp, 1); return 0;
 	case WM_IME_STARTCOMPOSITION:
-		ime_position();
+		if (ntabs) ime_position();
 		break;
 	case WM_MOUSEWHEEL: {
+		if (!ntabs) return 0;
 		POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
 		ScreenToClient(h, &p);
-		int x = (p.x - border) / cw, y = (p.y - border) / ch;
-		int up = GET_WHEEL_DELTA_WPARAM(wp) > 0;
-		if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
-		int mods = (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT ? TM_SHIFT : 0) |
-		           (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL ? TM_CTRL : 0);
-		if (term_mouse(T, ME_PRESS, up ? 64 : 65, x, y, mods)) return 0;
+		int up = GET_WHEEL_DELTA_WPARAM(wp) > 0, ks = GET_KEYSTATE_WPARAM(wp);
+		if ((ks & MK_CONTROL) && (ks & MK_SHIFT)) { setopacity(opacity + (up ? 5 : -5)); return 0; }
+		if (ks & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
+		if (p.y < tbh) { switchtab((cur + (up ? ntabs - 1 : 1)) % ntabs); return 0; }
+		int x = (p.x - pad) / cw, y = (p.y - tbh - pad) / ch;
+		if (term_mouse(T, ME_PRESS, up ? 64 : 65, x, y, ks & MK_SHIFT ? TM_SHIFT : 0)) return 0;
 		if (T->alt) { for (int i = 0; i < 3; i++) term_key(T, up ? TK_UP : TK_DOWN, 0); }
 		else { term_scroll_view(T, up ? 3 : -3); schedule(); }
 		return 0;
 	}
+	case WM_SETCURSOR:
+		if (LOWORD(lp) == HTCLIENT) {
+			POINT p;
+			GetCursorPos(&p);
+			ScreenToClient(h, &p);
+			SetCursor(LoadCursorW(NULL, (LPCWSTR)(p.y < tbh ? IDC_ARROW : IDC_IBEAM)));
+			return TRUE;
+		}
+		break;
 	case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
 	case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MOUSEMOVE:
-		mouse(msg, wp, lp);
+		if (ntabs) mouse(msg, wp, lp);
+		return 0;
+	case WM_CLOSE:
+		if (!ntabs) { DestroyWindow(h); return 0; }
+		while (ntabs > 1) closetab(ntabs - 1);
+		closetab(0); /* destroys the window */
 		return 0;
 	case WM_DESTROY:
-		if (pcon) pClosePC(pcon);
 		PostQuitMessage(0);
 		return 0;
 	}
@@ -652,29 +1079,9 @@ static WCHAR *build_cmdline(int argc, WCHAR **argv, int start)
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
 	(void)prev; (void)cmd;
-	int argc, cols = cfg_cols, rows = cfg_rows;
+	int argc;
 	WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-	WCHAR *cmdline = NULL, *title = L"nterm";
-
-	MultiByteToWideChar(CP_UTF8, 0, cfg_font, -1, fontname, LF_FACESIZE);
-	fontsize = cfg_fontsize;
-	for (int i = 1; argv && i < argc; i++) {
-		if (!wcscmp(argv[i], L"-e") && i + 1 < argc) { cmdline = build_cmdline(argc, argv, i + 1); break; }
-		else if (!wcscmp(argv[i], L"-f") && i + 1 < argc) { wcsncpy(fontname, argv[++i], LF_FACESIZE - 1); }
-		else if (!wcscmp(argv[i], L"-s") && i + 1 < argc) { fontsize = _wtoi(argv[++i]); if (fontsize < 4) fontsize = 12; }
-		else if (!wcscmp(argv[i], L"-t") && i + 1 < argc) { title = argv[++i]; }
-		else if (!wcscmp(argv[i], L"-g") && i + 1 < argc) {
-			if (swscanf(argv[++i], L"%dx%d", &cols, &rows) != 2) { cols = cfg_cols; rows = cfg_rows; }
-		} else {
-			fatal(L"usage: nterm [-f font] [-s size] [-g COLSxROWS] [-t title] [-e command [args...]]");
-		}
-	}
-	if (!cmdline) {
-		WCHAR buf[MAX_PATH];
-		const WCHAR *sh = cfg_shell;
-		if (!sh || !*sh) sh = GetEnvironmentVariableW(L"COMSPEC", buf, MAX_PATH) ? buf : L"cmd.exe";
-		cmdline = _wcsdup(sh);
-	}
+	const WCHAR *title = L"nterm";
 
 	/* per-monitor DPI awareness (Windows 10 1703+), falling back to system DPI */
 	HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -683,15 +1090,44 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	SetCtx_t setctx = (SetCtx_t)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
 	GetDpiWin_t getdpi = (GetDpiWin_t)(void *)GetProcAddress(u32, "GetDpiForWindow");
 	if (!setctx || !setctx((HANDLE)(INT_PTR)-4)) SetProcessDPIAware();
+
+	load_settings();
+	for (int i = 1; argv && i < argc; i++) {
+		if (!wcscmp(argv[i], L"-e") && i + 1 < argc) { startcmd = build_cmdline(argc, argv, i + 1); break; }
+		else if (!wcscmp(argv[i], L"-f") && i + 1 < argc) { wcsncpy(cfg.font, argv[++i], LF_FACESIZE - 1); }
+		else if (!wcscmp(argv[i], L"-s") && i + 1 < argc) { int s = _wtoi(argv[++i]); if (s >= 5 && s <= 72) cfg.size = s; }
+		else if (!wcscmp(argv[i], L"-t") && i + 1 < argc) { title = argv[++i]; }
+		else if (!wcscmp(argv[i], L"-g") && i + 1 < argc) {
+			int c, r;
+			if (swscanf(argv[++i], L"%dx%d", &c, &r) == 2 && c >= 10 && r >= 3) { cfg.cols = c; cfg.rows = r; }
+		} else {
+			fatal(L"usage: nterm [-f font] [-s size] [-g COLSxROWS] [-t title] [-e command [args...]]\n\n"
+			      L"Settings are read from nterm.ini next to nterm.exe or in %APPDATA%\\nterm.");
+		}
+	}
+	if (!startcmd) {
+		WCHAR buf[MAX_PATH];
+		const WCHAR *sh = cfg.shell;
+		if (!*sh) sh = GetEnvironmentVariableW(L"COMSPEC", buf, MAX_PATH) ? buf : L"cmd.exe";
+		startcmd = _wcsdup(sh);
+	}
+	SetEnvironmentVariableW(L"TERM", L"xterm-256color");
+	SetEnvironmentVariableW(L"COLORTERM", L"truecolor");
+	SetEnvironmentVariableW(L"TERM_PROGRAM", L"nterm");
+
+	HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+	pCreatePC = (CreatePC_t)(void *)GetProcAddress(k32, "CreatePseudoConsole");
+	pResizePC = (ResizePC_t)(void *)GetProcAddress(k32, "ResizePseudoConsole");
+	pClosePC = (ClosePC_t)(void *)GetProcAddress(k32, "ClosePseudoConsole");
+	if (!pCreatePC || !pResizePC || !pClosePC) fatal(L"ConPTY is not available (Windows 10 1809+ required).");
+	HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+	if (dwm) pDwmSet = (DwmSetAttr_t)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
+
 	HDC sdc = GetDC(NULL);
 	dpi = GetDeviceCaps(sdc, LOGPIXELSY);
 	ReleaseDC(NULL, sdc);
-
-	InitializeCriticalSection(&lock);
+	fontsize = cfg.size;
 	loadfonts();
-	T = term_new(cols, rows, cfg_scrollback, ttywrite, NULL);
-	if (!T) fatal(L"out of memory");
-	term_set_colors(T, cfg_colors, cfg_fg, cfg_bg, cfg_cursor);
 
 	WNDCLASSW wc;
 	ZeroMemory(&wc, sizeof wc);
@@ -702,26 +1138,34 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	wc.lpszClassName = L"nterm";
 	RegisterClassW(&wc);
 
-	RECT r = { 0, 0, 2 * border + cols * cw, 2 * border + rows * ch };
+	RECT r = { 0, 0, 2 * pad + cfg.cols * cw, 2 * pad + cfg.rows * ch };
 	AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
 	hwnd = CreateWindowW(L"nterm", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
 	                     r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
 	if (!hwnd) fatal(L"cannot create window");
-	if (getdpi && (int)getdpi(hwnd) != dpi) { /* window opened on a monitor with another scale */
+	if (getdpi && (int)getdpi(hwnd) != dpi) { /* opened on a monitor with another scale */
 		dpi = getdpi(hwnd);
 		loadfonts();
-		RECT r2 = { 0, 0, 2 * border + cols * cw, 2 * border + rows * ch };
+		RECT r2 = { 0, 0, 2 * pad + cfg.cols * cw, 2 * pad + cfg.rows * ch };
 		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
 		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
 	}
+	style_titlebar();
+	if (cfg.opacity < 100) setopacity(cfg.opacity);
 
 	RECT cr;
 	GetClientRect(hwnd, &cr);
-	resize(cr.right, cr.bottom);
-	if (!memdc) { ww = cr.right; wh = cr.bottom; makebuffer(); }
-	spawn(cmdline);
+	ww = cr.right; wh = cr.bottom;
+	makebuffer();
+	if (!newtab()) { /* the window exists now, so pty messages have somewhere to go */
+		WCHAR msg[MAX_PATH + 64];
+		_snwprintf(msg, MAX_PATH + 64, L"cannot start: %ls", startcmd);
+		msg[MAX_PATH + 63] = 0;
+		fatal(msg);
+	}
 	ShowWindow(hwnd, show);
 	UpdateWindow(hwnd);
+	resetblink();
 
 	MSG m;
 	while (GetMessageW(&m, NULL, 0, 0) > 0) {
@@ -730,6 +1174,5 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		TranslateMessage(&m);
 		DispatchMessageW(&m);
 	}
-	if (proc) TerminateProcess(proc, 0);
 	return 0;
 }

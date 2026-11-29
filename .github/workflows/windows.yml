@@ -27,7 +27,16 @@ jobs:
         shell: pwsh
         run: ./tests/smoke.ps1 -Expect RED_TEXT,日本語テスト -Cmd 'powershell.exe -NoProfile -Command "Write-Host -ForegroundColor Red RED_TEXT; Write-Host 日本語テスト"'
 
+      - name: Screenshot
+        if: matrix.compiler == 'msvc'
+        shell: pwsh
+        run: ./tests/screenshot.ps1
+
       - uses: actions/upload-artifact@v4
         with:
           name: nterm-${{ matrix.compiler }}
-          path: nterm.exe
+          path: |
+            nterm.exe
+            nterm.ini
+            screenshot.png
+          if-no-files-found: ignore
