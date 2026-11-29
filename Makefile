@@ -23,13 +23,18 @@ nterm: src/x11.c $(SRC_CORE) $(HDR)
 
 # Windows: build natively with MinGW, or cross compile from Linux
 MINGW ?= x86_64-w64-mingw32-gcc
-nterm.exe: src/win32.c $(SRC_CORE) $(HDR)
-	$(MINGW) -std=c99 -O2 -Wall -Wextra -municode -mwindows -o $@ src/win32.c $(SRC_CORE) -lgdi32 -limm32 -lshell32 -s
+nterm.exe: src/win32.c src/side.c src/side.h $(SRC_CORE) $(HDR)
+	$(MINGW) -std=c99 -O2 -Wall -Wextra -municode -mwindows -o $@ src/win32.c src/side.c $(SRC_CORE) -lgdi32 -limm32 -lshell32 -s
 
 install: nterm
 	install -Dm755 nterm $(DESTDIR)$(PREFIX)/bin/nterm
 
-clean:
-	rm -f nterm nterm.exe
+# unit tests for the platform independent parts
+test: tests/test_side.c src/side.c src/side.h
+	$(CC) -std=c99 $(CFLAGS) -Isrc -o test_side tests/test_side.c src/side.c
+	./test_side
 
-.PHONY: all install clean
+clean:
+	rm -f nterm nterm.exe test_side test_side.exe
+
+.PHONY: all install clean test
