@@ -1,3 +1,5 @@
 nterm
 nterm.exe
 *.o
+*.obj
+dump.txt

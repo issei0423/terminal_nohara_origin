@@ -39,7 +39,8 @@ static HWND hwnd;
 static HDC memdc;
 static HBITMAP membmp;
 static HFONT font[2];
-static int cw, ch, ww, wh, border;
+static int cw, ch, ascent, ww, wh, border, dpi = 96;
+static HANDLE reader_thread;
 static Term *T;
 static PCON pcon;
 static HANDLE pin, pout, proc;
@@ -147,7 +148,7 @@ static void spawn(WCHAR *cmdline)
 	HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
 	CloseHandle(pi.hThread);
 	proc = pi.hProcess;
-	CloseHandle(CreateThread(NULL, 0, reader, NULL, 0, NULL));
+	reader_thread = CreateThread(NULL, 0, reader, NULL, 0, NULL);
 	CloseHandle(CreateThread(NULL, 0, waiter, NULL, 0, NULL));
 }
 
@@ -155,9 +156,8 @@ static void spawn(WCHAR *cmdline)
 
 static void loadfonts(void)
 {
-	HDC dc = GetDC(NULL);
-	int h = -MulDiv(fontsize, GetDeviceCaps(dc, LOGPIXELSY), 72);
-	ReleaseDC(NULL, dc);
+	int h = -MulDiv(fontsize, dpi, 72);
+	border = MulDiv(cfg_border, dpi, 96);
 	for (int i = 0; i < 2; i++) {
 		if (font[i]) DeleteObject(font[i]);
 		font[i] = CreateFontW(h, 0, 0, 0, i ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -175,6 +175,7 @@ static void loadfonts(void)
 	DeleteDC(tmp);
 	cw = s.cx > 0 ? s.cx : tm.tmAveCharWidth;
 	ch = tm.tmHeight;
+	ascent = tm.tmAscent;
 }
 
 static void drawrow(int y)
@@ -235,18 +236,16 @@ static void drawrow(int y)
 	}
 
 	HBRUSH lb = (HBRUSH)GetStockObject(DC_BRUSH);
-	TEXTMETRICW tm;
-	GetTextMetricsW(memdc, &tm);
 	for (int x = 0; x < n && x < cols; x++) {
 		if (!(l[x].attr & (A_UNDERLINE | A_STRUCK))) continue;
 		int w = l[x].attr & A_WIDE ? 2 * cw : cw;
 		SetDCBrushColor(memdc, cref(fgs[x]));
 		if (l[x].attr & A_UNDERLINE) {
-			RECT r = { border + x * cw, py + tm.tmAscent + 1, border + x * cw + w, py + tm.tmAscent + 2 };
+			RECT r = { border + x * cw, py + ascent + 1, border + x * cw + w, py + ascent + 2 };
 			FillRect(memdc, &r, lb);
 		}
 		if (l[x].attr & A_STRUCK) {
-			RECT r = { border + x * cw, py + tm.tmAscent * 2 / 3, border + x * cw + w, py + tm.tmAscent * 2 / 3 + 1 };
+			RECT r = { border + x * cw, py + ascent * 2 / 3, border + x * cw + w, py + ascent * 2 / 3 + 1 };
 			FillRect(memdc, &r, lb);
 		}
 	}
@@ -326,10 +325,9 @@ static void makebuffer(void)
 	FillRect(memdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
 
-static void resize(int w, int h)
+/* recompute the grid from the window size (after a resize or a font change) */
+static void relayout(void)
 {
-	if (w <= 0 || h <= 0 || (w == ww && h == wh)) return;
-	ww = w; wh = h;
 	makebuffer();
 	int cols = (ww - 2 * border) / cw, rows = (wh - 2 * border) / ch;
 	term_resize(T, cols < 2 ? 2 : cols, rows < 1 ? 1 : rows);
@@ -339,6 +337,42 @@ static void resize(int w, int h)
 		pResizePC(pcon, sz);
 	}
 	render();
+}
+
+static void resize(int w, int h)
+{
+	if (w <= 0 || h <= 0 || (w == ww && h == wh)) return;
+	ww = w; wh = h;
+	relayout();
+}
+
+static void setfontsize(int pt)
+{
+	if (pt < 5 || pt > 72 || pt == fontsize) return;
+	fontsize = pt;
+	loadfonts();
+	relayout();
+}
+
+/* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test) */
+static void dumpscreen(void)
+{
+	WCHAR path[MAX_PATH];
+	if (!GetEnvironmentVariableW(L"NTERM_DUMP", path, MAX_PATH)) return;
+	FILE *f = _wfopen(path, L"wb");
+	if (!f) return;
+	for (int y = 0; y < T->rows; y++) {
+		int n;
+		const Cell *l = term_line(T, y, &n);
+		while (n > 0 && (l[n - 1].cp == ' ' || l[n - 1].cp == 0)) n--;
+		for (int x = 0; x < n; x++) {
+			char b[4];
+			if (l[x].attr & A_WDUMMY) continue;
+			fwrite(b, 1, utf8_encode(l[x].cp ? l[x].cp : ' ', b), f);
+		}
+		fputc('\n', f);
+	}
+	fclose(f);
 }
 
 /* ---------- clipboard ---------- */
@@ -510,27 +544,48 @@ static void ime_position(void)
 	ImmReleaseContext(hwnd, imc);
 }
 
+static void drain(void)
+{
+	char *data;
+	size_t n;
+	EnterCriticalSection(&lock);
+	data = rbuf; n = rlen;
+	rbuf = NULL; rlen = rcap = 0; posted = 0;
+	LeaveCriticalSection(&lock);
+	if (n) term_write(T, data, n);
+	free(data);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
 	switch (msg) {
-	case WM_PTY: {
-		char *data;
-		size_t n;
-		EnterCriticalSection(&lock);
-		data = rbuf; n = rlen;
-		rbuf = NULL; rlen = rcap = 0; posted = 0;
-		LeaveCriticalSection(&lock);
-		if (n) term_write(T, data, n);
-		free(data);
+	case WM_PTY:
+		drain();
 		schedule();
 		return 0;
-	}
 	case WM_TIMER:
 		if (wp == TIMER_DRAW) { KillTimer(h, TIMER_DRAW); timer_on = 0; render(); }
 		return 0;
 	case WM_CHILDEXIT:
+		/* closing the pseudo console flushes its last output; let the reader drain it */
+		if (pcon) { pClosePC(pcon); pcon = NULL; }
+		if (reader_thread) WaitForSingleObject(reader_thread, 3000);
+		drain();
+		dumpscreen();
 		DestroyWindow(h);
 		return 0;
+	case 0x02E0: { /* WM_DPICHANGED */
+		RECT *r = (RECT *)lp;
+		dpi = HIWORD(wp);
+		loadfonts();
+		ww = wh = -1; /* force relayout from the WM_SIZE that follows */
+		SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
+		             SWP_NOZORDER | SWP_NOACTIVATE);
+		RECT cr;
+		GetClientRect(h, &cr);
+		resize(cr.right, cr.bottom);
+		return 0;
+	}
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
 		HDC dc = BeginPaint(h, &ps);
@@ -556,6 +611,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		ScreenToClient(h, &p);
 		int x = (p.x - border) / cw, y = (p.y - border) / ch;
 		int up = GET_WHEEL_DELTA_WPARAM(wp) > 0;
+		if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
 		int mods = (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT ? TM_SHIFT : 0) |
 		           (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL ? TM_CTRL : 0);
 		if (term_mouse(T, ME_PRESS, up ? 64 : 65, x, y, mods)) return 0;
@@ -620,9 +676,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		cmdline = _wcsdup(sh);
 	}
 
-	SetProcessDPIAware();
+	/* per-monitor DPI awareness (Windows 10 1703+), falling back to system DPI */
+	HMODULE u32 = GetModuleHandleW(L"user32.dll");
+	typedef BOOL (WINAPI *SetCtx_t)(HANDLE);
+	typedef UINT (WINAPI *GetDpiWin_t)(HWND);
+	SetCtx_t setctx = (SetCtx_t)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+	GetDpiWin_t getdpi = (GetDpiWin_t)(void *)GetProcAddress(u32, "GetDpiForWindow");
+	if (!setctx || !setctx((HANDLE)(INT_PTR)-4)) SetProcessDPIAware();
+	HDC sdc = GetDC(NULL);
+	dpi = GetDeviceCaps(sdc, LOGPIXELSY);
+	ReleaseDC(NULL, sdc);
+
 	InitializeCriticalSection(&lock);
-	border = cfg_border;
 	loadfonts();
 	T = term_new(cols, rows, cfg_scrollback, ttywrite, NULL);
 	if (!T) fatal(L"out of memory");
@@ -642,6 +707,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	hwnd = CreateWindowW(L"nterm", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
 	                     r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
 	if (!hwnd) fatal(L"cannot create window");
+	if (getdpi && (int)getdpi(hwnd) != dpi) { /* window opened on a monitor with another scale */
+		dpi = getdpi(hwnd);
+		loadfonts();
+		RECT r2 = { 0, 0, 2 * border + cols * cw, 2 * border + rows * ch };
+		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
+		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
+	}
 
 	RECT cr;
 	GetClientRect(hwnd, &cr);

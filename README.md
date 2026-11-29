@@ -12,20 +12,26 @@ VT パーサと画面バッファ（`src/term.c`）は OS に依存しないの�
 
 ## ビルド
 
+### Windows (Windows 10 1809 以降)
+
+Visual Studio（C++ ビルドツール）か MinGW-w64 のどちらかが入っていれば、`build.bat` を実行するだけでビルドできます。
+
+```bat
+build.bat          :: 見つかったコンパイラでビルド
+build.bat msvc     :: Visual Studio を使う（vswhere で自動検出）
+build.bat gcc      :: MinGW-w64 を使う
+```
+
+Linux からのクロスコンパイルは `make nterm.exe` でできます。
+GitHub Actions（`.github/workflows/windows.yml`）では、MSVC と MinGW の両方でビルドし、
+実際に cmd.exe と PowerShell を起動して、最終画面に期待した文字列（日本語を含む）が出ていることを確認しています。
+
 ### Linux
 
 ```sh
 # Debian/Ubuntu: sudo apt install build-essential libx11-dev libxft-dev
 make
 ./nterm
-```
-
-### Windows (Windows 10 1809 以降)
-
-MinGW-w64 でビルドします（MSYS2 でも、Linux からのクロスコンパイルでも可）。
-
-```sh
-make nterm.exe
 ```
 
 ### macOS
@@ -39,7 +45,7 @@ nterm [-f フォント] [-g 列x行] [-t タイトル] [-e コマンド [引数.
 ```
 
 - Linux: `-f` は fontconfig 形式（例: `-f "JetBrains Mono:size=13"`）。日本語グリフは fontconfig のフォールバックで自動的に補われます。
-- Windows: `-f "MS Gothic" -s 12` のようにフォント名とポイント数を指定します。
+- Windows: `-f "MS Gothic" -s 12` のようにフォント名とポイント数を指定します。既定のシェルは `%COMSPEC%`（cmd.exe）で、`nterm -e powershell` のように変えられます（`src/config.h` の `cfg_shell` でも変更可）。
 
 | 操作 | キー |
 |---|---|
@@ -47,6 +53,7 @@ nterm [-f フォント] [-g 列x行] [-t タイトル] [-e コマンド [引数.
 | 貼り付け | Ctrl+Shift+V、Shift+Insert、中クリック（Windows は右クリックも） |
 | スクロールバック | Shift+PageUp / Shift+PageDown、マウスホイール |
 | 単語選択 / 行選択 | ダブルクリック / トリプルクリック |
+| 文字サイズ変更 | Ctrl+マウスホイール（Windows） |
 
 設定（フォント、色、スクロールバック行数、Windows で使うシェル）は `src/config.h` を編集して再ビルドします（suckless 方式）。
 
@@ -58,6 +65,7 @@ nterm [-f フォント] [-g 列x行] [-t タイトル] [-e コマンド [引数.
 - マウスレポート（X10 / 1002 / 1003 / SGR 1006）、bracketed paste、フォーカスイベント
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
 - 日本語入力（X11 は XIM、Windows は IMM）
+- Windows: モニタごとの DPI スケーリング（Per-Monitor V2）
 
 ## 意図的に入れていないもの
 

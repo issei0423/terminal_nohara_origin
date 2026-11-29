@@ -1,0 +1,33 @@
+name: windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [msvc, gcc]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (${{ matrix.compiler }})
+        shell: cmd
+        run: build.bat ${{ matrix.compiler }}
+
+      - name: Smoke test - cmd.exe
+        shell: pwsh
+        run: ./tests/smoke.ps1 -Expect HELLO_NTERM -Cmd 'cmd.exe /c echo HELLO_NTERM'
+
+      - name: Smoke test - PowerShell colors and Japanese
+        shell: pwsh
+        run: ./tests/smoke.ps1 -Expect RED_TEXT,日本語テスト -Cmd 'powershell.exe -NoProfile -Command "Write-Host -ForegroundColor Red RED_TEXT; Write-Host 日本語テスト"'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nterm-${{ matrix.compiler }}
+          path: nterm.exe
