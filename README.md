@@ -25,6 +25,7 @@ build.bat gcc      :: MinGW-w64 を使う
 Linux からのクロスコンパイルは `make nterm.exe` でできます。
 GitHub Actions（`.github/workflows/windows.yml`）では、MSVC と MinGW の両方でビルドし、
 実際に cmd.exe と PowerShell を起動して、最終画面に期待した文字列（日本語を含む）が出ていることを確認しています。
+そのほか、`nterm --open`（`tests/open.ps1`）、グラフのタブ（`tests/graph.ps1`）、係のグラフ（`tests/agents.ps1`）を、実際に窓を動かして確かめています（下の「Windows の画面」）。
 
 ### Linux
 
@@ -53,6 +54,18 @@ nterm が起動するシェルには、環境変数 `NTERM_HWND`（この窓の�
 それも無ければ `C:\Program Files\Git\usr\bin\vim.exe` です（コマンドの後ろに `+行 "パス"` が付きます）。
 `LANG` などが無いときは、エディタにだけ `LANG=C.UTF-8` を渡します（Git の vim が日本語を文字化けさせないため）。
 `NTERM_DUMP_OPEN=パス` を付けて起動すると、重ねたエディタが終わったときの最後の画面をそのファイルに書きます（`tests/open.ps1` が使います）。
+
+### Windows の画面（IDE として）
+
+3列：左（リポジトリ・使用量・係のグラフ・「＋ 新しい nterm」）、真ん中（AI の端末。`claude` や `codex` を動かす）、右（端末・AIメモ・グラフのタブ）。
+詳しくは [docs/layout.md](docs/layout.md)、作った経緯と持ち主のテストの手順は [docs/ide-requirements.md](docs/ide-requirements.md)。
+
+- **vim の重ね表示**：上の `nterm --open`（`editor=` で別のエディタ）
+- **グラフのタブ**：VS Code の拡張 Git Graph をまねた、自前の表（Graph・Description・Date・Author・Commit）。線は 12 色のベジェ、HEAD は空き丸、ブランチ・タグは札で出し、作業中の変更は一番上の「Uncommitted Changes (N)」の行になる。行を押すとその下に詳細の帯（メッセージ全文と、変えたファイルの木）が開き、ファイルを押すと表の下に差分が出る。もう一度押すか Esc で閉じる。`.git` の変化（ブランチ名に `/` を含むものも）を見張って、ひとりでに描き直す
+- **係のグラフ**：左の列の空きに、AI が出した係（Claude の Agent、Codex の子セッション）を、動いている ●・済み ✓・失敗 ✗ と経過時間で出す
+- **AIメモ**：メインで動いている Claude Code か Codex の考えと使ったツールが流れる
+- `NTERM_DUMP_SIDE=パス`：グラフのタブと係の一覧を、変わるたびに文字でそのファイルへ書く（`tests/graph.ps1`・`tests/agents.ps1` が使う）。`NTERM_DUMP=パス`・`NTERM_DUMP_OPEN=パス` は、終わったときの画面を書く
+- `CLAUDE_CONFIG_DIR`・`CODEX_HOME` を設定すると、記録（`projects`・`sessions`）と使用量をそこから読む
 
 ### Windows の設定（nterm.ini）
 
@@ -111,7 +124,7 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
 - 日本語入力（Windows は IMM、X11 は XIM）
 - Windows: `nterm --open ファイル [+行]` で vim を真ん中に重ねる（閉じるとメインに戻る）
-- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）、左下に「＋ 新しい nterm」（いまのフォルダで新しいウィンドウを開く）。メインのシェルで `cd` すると、左の列・グラフ・AIメモがそのフォルダに切り替わる（OSC 7・OSC 9;9・Git Bash のタイトルから読む）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、コミットのグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
+- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）、左下に「＋ 新しい nterm」（いまのフォルダで新しいウィンドウを開く）。メインのシェルで `cd` すると、左の列・グラフ・AIメモがそのフォルダに切り替わる（OSC 7・OSC 9;9・Git Bash のタイトルから読む）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、Git Graph まねのコミットのグラフ（詳細の帯・差分つき）。左の列の空きに係のグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
 
 ## 意図的に入れていないもの
 
