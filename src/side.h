@@ -60,6 +60,10 @@ int side_memo_line(const char *line, MemoState *st, MemoFn fn, void *ud);
 /* the cwd in a Codex session log's session_meta line. Returns 1 when found */
 int side_codex_cwd(const char *text, char *out, size_t n);
 
+/* ~/.claude/sessions/<pid>.json -> its "cwd" (Claude Code keeps it up to date, /cd included).
+ * Returns 1 when found and it fits in out */
+int side_claude_session_cwd(const char *json, char *out, size_t n);
+
 /* a Codex session_meta line: is this session a sub-agent of another? child is 1 then (source.subagent.thread_spawn
  * is there, or thread_source is "subagent"). The other fields are "" when missing. Returns child */
 typedef struct {

@@ -180,6 +180,16 @@ static void cwds(void)
 	CHECK(!side_title_cwd("\xe2\x97\x91 graph", p, sizeof p));
 	CHECK(!side_title_cwd("Claude Code", p, sizeof p));
 	CHECK(!side_title_cwd(":/c/x", p, sizeof p));
+
+	/* ~/.claude/sessions/<pid>.json: where Claude Code is now (it follows /cd) */
+	CHECK(side_claude_session_cwd("{\"pid\":31888,\"sessionId\":\"x\",\"cwd\":\"C:\\\\Users\\\\a\\\\claude-task-bar\",\"kind\":\"interactive\"}",
+	                              p, sizeof p) && !strcmp(p, "C:\\Users\\a\\claude-task-bar"));
+	CHECK(side_claude_session_cwd(" { \"cwd\" : \"C:\\\\\\u30d5\" } ", p, sizeof p) && !strcmp(p, "C:\\\xe3\x83\x95"));
+	CHECK(!side_claude_session_cwd("{\"name\":\"cwd\",\"pid\":1}", p, sizeof p)); /* a value that looks like the key */
+	CHECK(!side_claude_session_cwd("{\"cwd\":\"\"}", p, sizeof p));
+	CHECK(!side_claude_session_cwd("{\"cwd\":5}", p, sizeof p));
+	CHECK(!side_claude_session_cwd("", p, sizeof p));
+	CHECK(!side_claude_session_cwd("{\"cwd\":\"C:\\\\abcdef\"}", p, 4)); /* does not fit: no cut-off path */
 }
 
 /* ---------- agents (shapes copied from real logs; ids and paths made up) ---------- */
