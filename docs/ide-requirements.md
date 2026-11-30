@@ -66,7 +66,7 @@
 
 ## 2. のテストの手順（持ち主へ）
 
-**開く exe**：この worktree でビルドした `C:\Users\calif\worktrees\terminal_nohara_origin\T3\nterm.exe`（ブランチ `feat/ide`、PR は feat/glass の上）。いま使っている `C:\Users\calif\terminal_nohara_origin\nterm.exe` とは別のファイルなので、混ざらない。あなたの `%APPDATA%\nterm\nterm.ini`（すりガラスや透かしの絵）はそのまま効く。
+**開く exe**：スタートメニューの「nterm IDE」。あなたの `%APPDATA%\nterm\nterm.ini`（すりガラスや透かしの絵）はそのまま効く。
 
 **Windows で作り直した部分の中身は [layout.md](layout.md)**。画面が見やすいように、まず Claude Code か Codex を動かしているフォルダ（Claude の記録があるフォルダ）で起動する。
 
