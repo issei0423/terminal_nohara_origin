@@ -83,9 +83,12 @@ try {
   [GW]::SetForegroundWindow($h) | Out-Null
 
   function Click($cx, $cy) { # client coordinates
+    [GW]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, 3) | Out-Null  # topmost and in front, so the click lands on nterm
+    [GW]::SetForegroundWindow($h) | Out-Null
+    Start-Sleep -Milliseconds 200
     $pt = New-Object GW+PT; [GW]::ClientToScreen($h, [ref]$pt) | Out-Null
     [GW]::SetCursorPos($pt.X + [int]$cx, $pt.Y + [int]$cy) | Out-Null
-    Start-Sleep -Milliseconds 150
+    Start-Sleep -Milliseconds 250
     [GW]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 60; [GW]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
   }
   function Shot($name) {
