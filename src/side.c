@@ -573,6 +573,19 @@ int side_codex_cwd(const char *text, char *out, size_t n)
 	return out[0] != 0;
 }
 
+int side_claude_session_cwd(const char *json, char *out, size_t n)
+{
+	const char *root = ws(json);
+	if (!n) return 0;
+	out[0] = 0;
+	if (*root != '{') return 0;
+	char *cwd = jstrdup(jkey(root, "cwd"));
+	int ok = cwd && cwd[0] && strlen(cwd) < n;
+	if (ok) memcpy(out, cwd, strlen(cwd) + 1);
+	free(cwd);
+	return ok;
+}
+
 static void str_into(const char *v, char *out, size_t n)
 {
 	char *s = jstrdup(v);

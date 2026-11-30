@@ -10,6 +10,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <imm.h>
 #include <shellapi.h>
 #include <math.h>
@@ -3757,6 +3758,62 @@ static void follow_shell(void)
 	}
 }
 
+/* Claude Code running under the main shell does not tell the terminal when it moves (/cd, or the
+ * folder it was started in after the shell's last prompt), but it writes where it is to
+ * ~/.claude/sessions/<pid>.json. While one runs there, follow that "cwd". When it ends, the shell's
+ * next prompt sets the title again and follow_shell takes over. */
+static void follow_claude(void)
+{
+	if (!mainp || !mainp->pty || mainp->dead || !mainp->proc) return;
+	DWORD shell = GetProcessId(mainp->proc);
+	if (!shell) return;
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE) return;
+	enum { MAXP = 4096 };
+	static DWORD pid[MAXP], ppid[MAXP];
+	static unsigned char isclaude[MAXP];
+	int n = 0;
+	PROCESSENTRY32W pe;
+	pe.dwSize = sizeof pe;
+	for (BOOL ok = Process32FirstW(snap, &pe); ok && n < MAXP; ok = Process32NextW(snap, &pe)) {
+		pid[n] = pe.th32ProcessID;
+		ppid[n] = pe.th32ParentProcessID;
+		isclaude[n] = !_wcsicmp(pe.szExeFile, L"claude.exe");
+		n++;
+	}
+	CloseHandle(snap);
+
+	DWORD found = 0;
+	for (int i = 0; i < n && !found; i++) {
+		if (!isclaude[i]) continue;
+		DWORD up = ppid[i];
+		for (int depth = 0; depth < 12 && up; depth++) { /* is the main shell an ancestor? */
+			if (up == shell) { found = pid[i]; break; }
+			int j = 0;
+			while (j < n && pid[j] != up) j++;
+			if (j == n || ppid[j] == up) break;
+			up = ppid[j];
+		}
+	}
+	if (!found) return;
+
+	WCHAR path[MAX_PATH];
+	if (!homedir(L"CLAUDE_CONFIG_DIR", L".claude", path) || wcslen(path) + 32 >= MAX_PATH) return;
+	_snwprintf(path + wcslen(path), 32, L"\\sessions\\%lu.json", (unsigned long)found);
+	path[MAX_PATH - 1] = 0;
+	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	                       NULL, OPEN_EXISTING, 0, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	char buf[16384];
+	DWORD got = 0;
+	BOOL rd = ReadFile(f, buf, sizeof buf - 1, &got, NULL);
+	CloseHandle(f);
+	if (!rd || !got) return;
+	buf[got] = 0;
+	char cwd[MAX_PATH * 3];
+	if (side_claude_session_cwd(buf, cwd, sizeof cwd)) setdir(cwd); /* setdir ignores the same folder */
+}
+
 /* another nterm window, in the folder the shell is in now */
 static void newwindow(void)
 {
@@ -4158,6 +4215,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		} else if (wp == TIMER_MEMO && mainp) {
 			static int ticks;
 			if (++ticks % 4 == 0) memo_pick(); /* about every 3 s: has another session become the newest? */
+			if (ticks % 3 == 0) follow_claude(); /* about every 2 s: has Claude Code moved? */
 			memo_poll();
 			ag_tick();
 		} else if (wp == TIMER_BLINK && mainp) {
