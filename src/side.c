@@ -434,3 +434,70 @@ int side_codex_cwd(const char *text, char *out, size_t n)
 	free(cwd);
 	return out[0] != 0;
 }
+
+/* ---------- the shell's folder: OSC 7, OSC 9;9 and Git Bash's title ---------- */
+
+int side_win_path(const char *p, char *out, size_t n)
+{
+	char b[1024];
+	size_t k = 0;
+	if (!n) return 0;
+	out[0] = 0;
+	if (!p) return 0;
+	if (p[0] == '"') p++;
+	if (p[0] == '/' && ((p[1] | 32) >= 'a' && (p[1] | 32) <= 'z') && p[2] == ':') p++; /* /C:/x (from a URI) */
+	if (!strncmp(p, "/cygdrive/", 10)) p += 9;
+	if (((p[0] | 32) >= 'a' && (p[0] | 32) <= 'z') && p[1] == ':') {
+		b[k++] = (char)(p[0] & ~32);
+		b[k++] = ':';
+		p += 2;
+	} else if (p[0] == '/' && ((p[1] | 32) >= 'a' && (p[1] | 32) <= 'z') && (p[2] == '/' || p[2] == 0 || p[2] == '"')) {
+		b[k++] = (char)(p[1] & ~32); /* /c/Users -> C:\Users */
+		b[k++] = ':';
+		p += 2;
+	} else if (!(p[0] == '\\' && p[1] == '\\')) {
+		return 0; /* /usr/... and other paths only the shell can resolve */
+	}
+	for (; *p && *p != '"' && k < sizeof b - 2; p++) b[k++] = *p == '/' ? '\\' : *p;
+	if (*p && *p != '"') return 0; /* too long */
+	if (k == 2) b[k++] = '\\';     /* C: -> C:\ */
+	while (k > 3 && b[k - 1] == '\\') k--;
+	b[k] = 0;
+	if (k + 1 > n) return 0;
+	memcpy(out, b, k + 1);
+	return 1;
+}
+
+static int hexv(int c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+}
+
+int side_osc_cwd(const char *s, char *out, size_t n)
+{
+	char b[1024];
+	size_t k = 0;
+	if (!n) return 0;
+	out[0] = 0;
+	if (!s) return 0;
+	if (strncmp(s, "file://", 7)) return side_win_path(s, out, n); /* OSC 9;9 gives the path itself */
+	s += 7;
+	while (*s && *s != '/') s++; /* the host */
+	for (; *s && k < sizeof b - 1; s++) {
+		int h, l;
+		if (*s == '%' && (h = hexv(s[1])) >= 0 && (l = hexv(s[2])) >= 0) { b[k++] = (char)(h << 4 | l); s += 2; }
+		else b[k++] = *s;
+	}
+	b[k] = 0;
+	return side_win_path(b, out, n);
+}
+
+int side_title_cwd(const char *title, char *out, size_t n)
+{
+	const char *p = title;
+	if (n) out[0] = 0;
+	if (!p) return 0;
+	while ((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')) p++;
+	if (p == title || p - title > 16 || p[0] != ':' || p[1] != '/') return 0;
+	return side_win_path(p + 1, out, n);
+}

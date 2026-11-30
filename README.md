@@ -46,9 +46,27 @@ nterm [-f フォント] [-s サイズ] [-g 列x行] [-t タイトル] [-e コマ
 
 ### Windows の設定（nterm.ini）
 
-`nterm.exe` と同じフォルダか `%APPDATA%\nterm\nterm.ini` に置くと読み込まれます（再ビルド不要）。
+`nterm.exe` と同じフォルダの `nterm.ini` を読み、`%APPDATA%\nterm\nterm.ini` があればその設定で上書きします（再ビルド不要）。
+自分だけの設定（背景の絵など）は `%APPDATA%` 側に書くと、リポジトリを汚しません。
 サンプルはリポジトリの `nterm.ini` にあります。フォント、日本語フォント、サイズ、行間、余白、
 テーマ（`dark` / `light`）、色、透明度、3列の比率（`layout=2:6:2`）、カーソル点滅、起動するシェル（`powershell.exe`、`wsl.exe` など）を設定できます。
+シェルの既定は Git Bash（Git for Windows が入っていれば。`ls` や `grep` が使えます）、無ければ PowerShell、それも無ければ cmd.exe です。
+
+背景を透かす設定です（Windows 11）：
+
+```ini
+; すりガラス（acrylic / mica / none）。文字は透けず、背景の色の部分だけが透ける
+glass=acrylic
+; 背景の濃さ 0-100
+glass_opacity=72
+; メインの列に薄く出す絵（PNG / JPEG）。相対パスは、その ini のあるフォルダから
+background_image=watermark.png
+background_image_opacity=14
+; 列の幅・高さの短いほうに対する大きさ（%）
+background_image_size=45
+; center / top-left / top-right / bottom-left / bottom-right
+background_image_position=bottom-right
+```
 
 既定のフォントは Cascadia Mono（無ければ Consolas）で、日本語など足りない文字は
 BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシック）で表示します。
@@ -61,10 +79,10 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 | 左右の列の幅を変える | 列の境目をドラッグ |
 | 右の列のタブ（端末・AIメモ・グラフ） | タブをクリック |
 | 入力先を右の端末 / メインへ | クリック、または Ctrl+Shift+→ / Ctrl+Shift+← |
-| コピー | 選択するだけ（または Ctrl+Shift+C） |
-| 貼り付け | Ctrl+Shift+V、Shift+Insert、右クリック |
+| コピー | 選択するだけ。Ctrl+C（選んでいるとき。選んでいなければ中断）、Ctrl+Shift+C、選んだところで右クリック |
+| 貼り付け | Ctrl+V、Ctrl+Shift+V、Shift+Insert、右クリック |
 | 文字サイズ | Ctrl+ホイール、Ctrl+`+` / Ctrl+`-` / Ctrl+0 |
-| 透明度 | Ctrl+Shift+ホイール |
+| 透明度 | Ctrl+Shift+ホイール（`glass` のときは背景だけ。文字は濃いまま） |
 | URL を開く | Ctrl+クリック |
 | スクロールバック | Shift+PageUp / Shift+PageDown、ホイール |
 | 単語選択 / 行選択 | ダブルクリック / トリプルクリック |
@@ -82,7 +100,7 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 - マウスレポート（X10 / 1002 / 1003 / SGR 1006）、bracketed paste、フォーカスイベント
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
 - 日本語入力（Windows は IMM、X11 は XIM）
-- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、コミットのグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
+- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）、左下に「＋ 新しい nterm」（いまのフォルダで新しいウィンドウを開く）。メインのシェルで `cd` すると、左の列・グラフ・AIメモがそのフォルダに切り替わる（OSC 7・OSC 9;9・Git Bash のタイトルから読む）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、コミットのグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
 
 ## 意図的に入れていないもの
 

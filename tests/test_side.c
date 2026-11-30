@@ -160,6 +160,28 @@ static void memo(void)
 	CHECK(!side_codex_cwd("{\"type\":\"event_msg\"}", cwd, sizeof cwd));
 }
 
+static void cwds(void)
+{
+	char p[256];
+	CHECK(side_win_path("/c/Users/a", p, sizeof p) && !strcmp(p, "C:\\Users\\a"));
+	CHECK(side_win_path("C:/Users/a/", p, sizeof p) && !strcmp(p, "C:\\Users\\a"));
+	CHECK(side_win_path("/d", p, sizeof p) && !strcmp(p, "D:\\"));
+	CHECK(side_win_path("/cygdrive/e/x", p, sizeof p) && !strcmp(p, "E:\\x"));
+	CHECK(side_win_path("\"C:\\a b\\\"", p, sizeof p) && !strcmp(p, "C:\\a b"));
+	CHECK(!side_win_path("/usr/bin", p, sizeof p));
+	CHECK(!side_win_path("/c/x", p, 4));
+	CHECK(side_osc_cwd("file://MSI/c/Users/a%20b", p, sizeof p) && !strcmp(p, "C:\\Users\\a b"));
+	CHECK(side_osc_cwd("file:///C:/Users/a", p, sizeof p) && !strcmp(p, "C:\\Users\\a"));
+	CHECK(side_osc_cwd("C:\\Users\\a", p, sizeof p) && !strcmp(p, "C:\\Users\\a"));
+	CHECK(side_title_cwd("MINGW64:/c/Users/calif/terminal_nohara_origin", p, sizeof p) &&
+	      !strcmp(p, "C:\\Users\\calif\\terminal_nohara_origin"));
+	CHECK(side_title_cwd("MSYS:/c", p, sizeof p) && !strcmp(p, "C:\\"));
+	CHECK(!side_title_cwd("MINGW64:/usr/bin", p, sizeof p));
+	CHECK(!side_title_cwd("\xe2\x97\x91 graph", p, sizeof p));
+	CHECK(!side_title_cwd("Claude Code", p, sizeof p));
+	CHECK(!side_title_cwd(":/c/x", p, sizeof p));
+}
+
 int main(void)
 {
 	claude();
@@ -167,6 +189,7 @@ int main(void)
 	git();
 	labels();
 	memo();
+	cwds();
 	if (fails) { printf("%d failed\n", fails); return 1; }
 	printf("side tests passed\n");
 	return 0;

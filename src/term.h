@@ -91,6 +91,8 @@ struct Term {
 
 	char title[256];
 	int title_changed;
+	char cwd[512];      /* the shell's folder as it reported it: OSC 7 (a file:// URI) or OSC 9;9 (a path) */
+	int cwd_changed;
 
 	TermWriteFn write;
 	void *ud;
