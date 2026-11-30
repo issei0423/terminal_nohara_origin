@@ -36,6 +36,7 @@
 #define TIMER_SIDE   3 /* re-read the side column data */
 #define TIMER_GRAPH  4 /* look for changes in .git */
 #define TIMER_MEMO   5 /* follow the AI session log */
+#define OPEN_MAGIC   0x4e544f50 /* WM_COPYDATA from "nterm --open": cwd, path, line */
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
@@ -69,7 +70,7 @@ static const Theme themes[] = {
 };
 
 static struct {
-	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH], sideshell[MAX_PATH];
+	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH], sideshell[MAX_PATH], editor[MAX_PATH];
 	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
 	int left, right; /* side column widths, per mille of the window */
 	unsigned c[16], fg, bg, cursor, sel, bar;
@@ -180,6 +181,7 @@ static void load_settings(void)
 	if (!cfg.jpfont[0]) pick_font(cfg.jpfont, jpfonts);
 	INI_STR(L"shell", L"", cfg.shell, MAX_PATH);
 	INI_STR(L"side_shell", L"powershell.exe -NoLogo", cfg.sideshell, MAX_PATH);
+	INI_STR(L"editor", L"", cfg.editor, MAX_PATH);
 	cfg.size = INI_INT(L"size", 12);
 	cfg.pad = INI_INT(L"padding", 8);
 	cfg.opacity = INI_INT(L"opacity", 100);
@@ -260,7 +262,8 @@ typedef struct {
 /* one window = one project. The main terminal sits between two side columns; the right column
  * has tabs: a second terminal, the AI memo and the commit graph (a terminal fed by git log) */
 static Pane *mainp, *rtermp, *graphp, *thinkp, *toolp; /* thinkp / toolp: the AI memo tab */
-#define NPANES 5
+static Pane *edp; /* the editor (vim) laid over the main column by "nterm --open"; NULL when closed */
+#define NPANES 6
 static Pane *focusp; /* gets the keyboard */
 static Pane *DP;     /* the pane being drawn */
 static Pane *selp;   /* the pane of the last mouse selection */
@@ -468,7 +471,7 @@ static void present(HDC dc, int x0, int y0, int x1, int y1)
 
 static Pane *findpane(int id)
 {
-	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++)
 		if (ps[i] && ps[i]->id == id) return ps[i];
 	return NULL;
@@ -530,7 +533,7 @@ static DWORD WINAPI waiter(LPVOID arg)
 	return 0;
 }
 
-static int spawn(Pane *tb, const WCHAR *cmd)
+static int spawn(Pane *tb, const WCHAR *cmd, const WCHAR *dir)
 {
 	HANDLE inR, inW, outR, outW;
 	if (!CreatePipe(&inR, &inW, NULL, 0)) return 0;
@@ -554,7 +557,7 @@ static int spawn(Pane *tb, const WCHAR *cmd)
 		return 0;
 	WCHAR *line = _wcsdup(cmd); /* CreateProcessW may modify it */
 	BOOL ok = CreateProcessW(NULL, line, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
-	                         NULL, NULL, &si.StartupInfo, &pi);
+	                         NULL, dir, &si.StartupInfo, &pi);
 	free(line);
 	DeleteProcThreadAttributeList(si.lpAttributeList);
 	HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
@@ -1152,7 +1155,8 @@ static const WCHAR *const rtabname[3] = { L"端末", L"AIメモ", L"グラフ" }
 static int visible(const Pane *p)
 {
 	if (!p) return 0;
-	if (p == mainp) return 1;
+	if (p == mainp) return !edp; /* the editor covers the main column */
+	if (p == edp) return 1;
 	return rvis && ((p == rtermp && rtab == 0) || ((p == thinkp || p == toolp) && rtab == 1) ||
 	               (p == graphp && rtab == 2));
 }
@@ -1247,7 +1251,7 @@ static void drawsides(void)
 	drawleft(mx - d);
 	if (mx > 0) fillrect(mx - d, 0, d, wh, line);
 	if (rx < ww) fillrect(rx, 0, d, wh, line);
-	drawframe(mainp);
+	drawframe(edp ? edp : mainp);
 	int x0 = rightx(), w = ww - x0;
 	if (w <= 0) return;
 	if (!rvis) { fillrect(x0, 0, w, wh, cfg.bar); return; }
@@ -1284,7 +1288,7 @@ static void renderpane(Pane *p)
 static void render(void)
 {
 	if (!memdc || !mainp) return;
-	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++)
 		if (visible(ps[i])) renderpane(ps[i]);
 	DP = focusp;
@@ -1386,13 +1390,14 @@ static void relayout(void)
 	tbh = MulDiv(30, dpi, 96);
 	rvis = rw >= 2 * pad + 8 * cw && wh >= tbh + 2 * pad + 2 * ch;
 	fitpane(mainp, mx, 0, mw, wh);
+	if (edp) fitpane(edp, mx, 0, mw, wh);
 	if (rvis) {
 		fitpane(rtermp, x0, tbh, rw, wh - tbh);
 		fitpane(graphp, x0, tbh, rw, wh - tbh);
 		int hh = MulDiv(22, dpi, 96), mh = wh - tbh - 2 * hh, th = mh * 6 / 10;
 		fitpane(thinkp, x0, tbh + hh, rw, th);
 		fitpane(toolp, x0, tbh + 2 * hh + th, rw, mh - th);
-	} else if (focusp != mainp) {
+	} else if (focusp != mainp && focusp != edp) {
 		focusp = mainp;
 	}
 	drawsides();
@@ -1426,11 +1431,12 @@ static void setopacity(int pct)
 	}
 }
 
-/* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test) */
-static void dumpscreen(Term *t)
+/* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test).
+ * NTERM_DUMP_OPEN=path: the same for the editor laid over the main column, when it closes */
+static void dumpscreen(Term *t, const WCHAR *var)
 {
 	WCHAR path[MAX_PATH];
-	if (!GetEnvironmentVariableW(L"NTERM_DUMP", path, MAX_PATH)) return;
+	if (!GetEnvironmentVariableW(var, path, MAX_PATH)) return;
 	FILE *f = _wfopen(path, L"wb");
 	if (!f) return;
 	for (int y = 0; y < t->rows; y++) {
@@ -1508,8 +1514,8 @@ static int openpanes(void)
 	GetClientRect(hwnd, &cr);
 	ww = cr.right; wh = cr.bottom;
 	relayout(); /* before spawn: the grids take the window's size */
-	if (!spawn(mainp, startcmd)) return 0;
-	if (!spawn(rtermp, cfg.sideshell)) {
+	if (!spawn(mainp, startcmd, NULL)) return 0;
+	if (!spawn(rtermp, cfg.sideshell, NULL)) {
 		rtermp->dead = 1;
 		say(rtermp, "\033[90m[side_shell を起動できませんでした。nterm.ini を確かめてください]\033[0m\r\n");
 	}
@@ -1521,6 +1527,7 @@ static int openpanes(void)
 
 static void closeall(void)
 {
+	freepane(edp); edp = NULL;
 	freepane(rtermp); rtermp = NULL;
 	freepane(graphp); graphp = NULL;
 	freepane(thinkp); thinkp = NULL;
@@ -1532,7 +1539,7 @@ static void closeall(void)
 
 static void setfocus(Pane *p)
 {
-	if (!p || p == focusp || (p != mainp && !visible(p))) return;
+	if (!p || p == focusp || (p != mainp && !visible(p))) return; /* mainp may take the keyboard while covered */
 	term_focus(focusp->t, 0);
 	focusp = p;
 	term_focus(p->t, 1);
@@ -2154,11 +2161,11 @@ static int keydown(WPARAM vk)
 		case VK_RIGHT: /* to the right terminal */
 			if (rvis) { settab(0); setfocus(rtermp); }
 			return 1;
-		case VK_LEFT: setfocus(mainp); return 1;
+		case VK_LEFT: setfocus(edp ? edp : mainp); return 1; /* the middle: the editor while it is open */
 		}
 	}
 	if (focusp->dead) { /* the right terminal's shell has exited: Enter starts it again */
-		if (vk == VK_RETURN && spawn(focusp, cfg.sideshell)) say(focusp, "\r\n");
+		if (vk == VK_RETURN && spawn(focusp, cfg.sideshell, NULL)) say(focusp, "\r\n");
 		return 1;
 	}
 	if (mods == TM_CTRL) {
@@ -2218,7 +2225,7 @@ static void charin(WCHAR c, int alt)
 /* the visible pane under (px, py) */
 static Pane *paneat(int px, int py)
 {
-	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++) {
 		Pane *p = ps[i];
 		if (visible(p) && px >= p->x && px < p->x + p->w && py >= p->y && py < p->y + p->h) return p;
@@ -2268,7 +2275,7 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 	if (!p) return;
 	Term *t = p->t;
 	/* a click moves the keyboard to a terminal; the graph and the memo only take selections */
-	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && (p == mainp || p == rtermp)) setfocus(p);
+	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && (p == mainp || p == rtermp || p == edp)) setfocus(p);
 	int x = clampi((px - p->x - pad) / cw, 0, t->cols - 1), y = clampi((py - p->y - pad) / ch, 0, t->rows - 1);
 	if (px < p->x + pad) x = 0;
 	if (py < p->y + pad) y = 0;
@@ -2330,6 +2337,78 @@ static void ime_position(void)
 	ImmReleaseContext(hwnd, imc);
 }
 
+/* ---------- the editor over the main column ("nterm --open FILE [+LINE]") ---------- */
+
+static int isfile(const WCHAR *p);
+
+/* the editor command: NTERM_EDITOR, else editor= in nterm.ini, else vim.exe on PATH, else Git's */
+static void pick_editor(WCHAR *out, int n)
+{
+	WCHAR env[MAX_PATH], tmp[MAX_PATH];
+	if (GetEnvironmentVariableW(L"NTERM_EDITOR", out, n) && out[0]) return;
+	if (cfg.editor[0]) { _snwprintf(out, n, L"%ls", cfg.editor); out[n - 1] = 0; return; }
+	if (SearchPathW(NULL, L"vim.exe", NULL, MAX_PATH, tmp, NULL)) {
+		_snwprintf(out, n, L"\"%ls\"", tmp); out[n - 1] = 0; return;
+	}
+	static const WCHAR *const roots[] = { L"ProgramFiles", L"ProgramW6432", L"LOCALAPPDATA" };
+	for (int i = 0; i < 3; i++) {
+		if (!GetEnvironmentVariableW(roots[i], env, MAX_PATH)) continue;
+		_snwprintf(tmp, MAX_PATH, i == 2 ? L"%ls\\Programs\\Git\\usr\\bin\\vim.exe" : L"%ls\\Git\\usr\\bin\\vim.exe", env);
+		tmp[MAX_PATH - 1] = 0;
+		if (isfile(tmp)) { _snwprintf(out, n, L"\"%ls\"", tmp); out[n - 1] = 0; return; }
+	}
+	_snwprintf(out, n, L"\"C:\\Program Files\\Git\\usr\\bin\\vim.exe\"");
+	out[n - 1] = 0;
+}
+
+/* put the editor over the main column. When it is already open, only the keyboard moves to it */
+static void openedit(const WCHAR *cwd, const WCHAR *path, int line)
+{
+	if (!mainp) return;
+	if (edp) { setfocus(edp); return; }
+	WCHAR ed[2048], cmd[4096];
+	pick_editor(ed, 2048);
+	if (line > 0) _snwprintf(cmd, 4096, L"%ls +%d \"%ls\"", ed, line, path);
+	else _snwprintf(cmd, 4096, L"%ls \"%ls\"", ed, path);
+	cmd[4095] = 0;
+	edp = newpane();
+	if (!edp) return;
+	fitpane(edp, mx, 0, mw, wh);
+	DWORD a = cwd[0] ? GetFileAttributesW(cwd) : INVALID_FILE_ATTRIBUTES;
+	/* msys vim reads the encoding from the locale; without LANG it shows UTF-8 text as bytes. Set it just for this start */
+	int setlang = !GetEnvironmentVariableW(L"LANG", NULL, 0) && !GetEnvironmentVariableW(L"LC_ALL", NULL, 0) &&
+	              !GetEnvironmentVariableW(L"LC_CTYPE", NULL, 0);
+	if (setlang) SetEnvironmentVariableW(L"LANG", L"C.UTF-8");
+	int ok = spawn(edp, cmd, a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? cwd : NULL);
+	if (setlang) SetEnvironmentVariableW(L"LANG", NULL);
+	if (!ok) {
+		freepane(edp);
+		edp = NULL;
+		say(mainp, "\r\n\033[90m[エディタを起動できませんでした。nterm.ini の editor= か NTERM_EDITOR を確かめてください]\033[0m\r\n");
+		return;
+	}
+	setfocus(edp);
+	drawsides();
+	render();
+}
+
+/* the editor's process has ended: drop it, give the keyboard back to the main terminal and redraw it all */
+static void closeedit(void)
+{
+	Pane *e = edp;
+	if (!e) return;
+	dumpscreen(e->t, L"NTERM_DUMP_OPEN");
+	edp = NULL;
+	if (selp == e) { selp = NULL; selecting = 0; }
+	if (focusp != e) term_focus(focusp->t, 0);
+	focusp = DP = mainp;
+	term_focus(mainp->t, 1);
+	resetblink();
+	freepane(e);
+	drawsides(); /* paints the main column's frame and marks every row to draw again */
+	render();
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
 	if (!hwnd) hwnd = h;
@@ -2364,11 +2443,27 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		if (tb->pc) { pClosePC(tb->pc); tb->pc = NULL; }
 		WaitForSingleObject(tb->rth, 3000);
 		drain(tb);
-		if (tb == mainp) { dumpscreen(tb->t); closeall(); return 0; }
+		if (tb == mainp) { dumpscreen(tb->t, L"NTERM_DUMP"); closeall(); return 0; }
+		if (tb == edp) { closeedit(); return 0; }
 		stoppane(tb); /* the right terminal: keep the pane, offer a restart */
 		tb->dead = 1;
 		say(tb, "\r\n\033[90m[終了しました。Enter で開き直します]\033[0m\r\n");
 		return 0;
+	}
+	case WM_COPYDATA: { /* "nterm --open": cwd, path, line as three NUL terminated strings */
+		const COPYDATASTRUCT *cd = (const COPYDATASTRUCT *)lp;
+		if (!mainp || !cd || cd->dwData != OPEN_MAGIC || !cd->lpData || cd->cbData < 3 * sizeof(WCHAR) || cd->cbData > 65536)
+			return FALSE;
+		size_t n = cd->cbData / sizeof(WCHAR);
+		WCHAR *b = calloc(n + 1, sizeof(WCHAR));
+		if (!b) return FALSE;
+		memcpy(b, cd->lpData, n * sizeof(WCHAR));
+		const WCHAR *cwd = b, *path = cwd + wcslen(cwd) + 1;
+		const WCHAR *ln = path < b + n ? path + wcslen(path) + 1 : b + n;
+		if (ln > b + n) ln = b + n;
+		if (path < b + n && *path) openedit(cwd, path, _wtoi(ln));
+		free(b);
+		return TRUE;
 	}
 	case WM_GRAPH:
 		free(graphtext);
@@ -2528,12 +2623,73 @@ static const WCHAR *default_shell(WCHAR *buf, int n)
 	return GetEnvironmentVariableW(L"COMSPEC", buf, n) ? buf : L"cmd.exe";
 }
 
+/* "/c/Users/a" and "/cygdrive/c/x" (what Git Bash passes) -> "C:\Users\a"; slashes become backslashes */
+static void msys_path(WCHAR *p)
+{
+	int o = wcsncmp(p, L"/cygdrive/", 10) ? 0 : 9;
+	if (p[o] == L'/' && ((p[o + 1] >= L'a' && p[o + 1] <= L'z') || (p[o + 1] >= L'A' && p[o + 1] <= L'Z')) &&
+	    (p[o + 2] == L'/' || p[o + 2] == 0)) {
+		WCHAR rest[MAX_PATH];
+		WCHAR drive = p[o + 1];
+		wcsncpy(rest, p + o + 2, MAX_PATH - 1);
+		rest[MAX_PATH - 1] = 0;
+		_snwprintf(p, MAX_PATH, L"%lc:%ls", drive, rest[0] ? rest : L"\\");
+		p[MAX_PATH - 1] = 0;
+	}
+	for (WCHAR *c = p; *c; c++)
+		if (*c == L'/') *c = L'\\';
+}
+
+static void errout(const char *msg)
+{
+	HANDLE e = GetStdHandle(STD_ERROR_HANDLE);
+	DWORD w;
+	if (e && e != INVALID_HANDLE_VALUE) WriteFile(e, msg, (DWORD)strlen(msg), &w, NULL);
+}
+
+/* nterm --open FILE [+LINE]: ask the nterm window this shell runs in (NTERM_HWND) to open the file.
+ * It only sends and exits: 0 sent, 1 not inside nterm / no such window / bad arguments */
+static int send_open(int argc, WCHAR **argv)
+{
+	WCHAR hs[32], file[MAX_PATH] = L"", full[MAX_PATH], cwd[MAX_PATH], msg[MAX_PATH * 2 + 16], *p = msg;
+	int line = 0;
+	DWORD n = GetEnvironmentVariableW(L"NTERM_HWND", hs, 32);
+	if (!n || n >= 32) { errout("nterm --open: NTERM_HWND is not set (run it from a shell inside nterm)\n"); return 1; }
+	HWND h = (HWND)(UINT_PTR)_wcstoui64(hs, NULL, 10);
+	if (!IsWindow(h)) { errout("nterm --open: the nterm window is gone\n"); return 1; }
+	for (int i = 2; i < argc; i++) {
+		if (argv[i][0] == L'+' && argv[i][1] >= L'0' && argv[i][1] <= L'9') line = _wtoi(argv[i] + 1);
+		else if (!file[0]) { wcsncpy(file, argv[i], MAX_PATH - 1); file[MAX_PATH - 1] = 0; }
+	}
+	if (!file[0]) { errout("usage: nterm --open FILE [+LINE]\n"); return 1; }
+	msys_path(file);
+	n = GetFullPathNameW(file, MAX_PATH, full, NULL);
+	if (!n || n >= MAX_PATH) { errout("nterm --open: bad path\n"); return 1; }
+	if (!GetCurrentDirectoryW(MAX_PATH, cwd)) cwd[0] = 0;
+	/* cwd, path, line: three strings, each ended by a NUL */
+	wcscpy(p, cwd); p += wcslen(cwd) + 1;
+	wcscpy(p, full); p += wcslen(full) + 1;
+	p += _snwprintf(p, 12, L"%d", line) + 1;
+	COPYDATASTRUCT cd;
+	cd.dwData = OPEN_MAGIC;
+	cd.cbData = (DWORD)((p - msg) * sizeof(WCHAR));
+	cd.lpData = msg;
+	DWORD_PTR res = 0;
+	if (!SendMessageTimeoutW(h, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 10000, &res) || !res) {
+		errout("nterm --open: the nterm window did not take it\n");
+		return 1;
+	}
+	return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
 	(void)prev; (void)cmd;
 	int argc;
 	WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 	const WCHAR *title = L"nterm";
+
+	if (argv && argc >= 2 && !wcscmp(argv[1], L"--open")) return send_open(argc, argv);
 
 	/* per-monitor DPI awareness (Windows 10 1703+), falling back to system DPI */
 	HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -2606,6 +2762,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		RECT r2 = { 0, 0, winwidth(), 2 * pad + cfg.rows * ch };
 		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
 		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
+	}
+	/* the shells nterm starts: where to send "nterm --open", and nterm.exe's folder first on PATH */
+	{
+		WCHAR hs[32], exe[MAX_PATH];
+		_snwprintf(hs, 32, L"%llu", (unsigned long long)(UINT_PTR)hwnd);
+		hs[31] = 0;
+		SetEnvironmentVariableW(L"NTERM_HWND", hs);
+		DWORD en = GetModuleFileNameW(NULL, exe, MAX_PATH);
+		WCHAR *sl = en && en < MAX_PATH ? wcsrchr(exe, L'\\') : NULL;
+		if (sl) {
+			*sl = 0;
+			DWORD pn = GetEnvironmentVariableW(L"PATH", NULL, 0);
+			WCHAR *np = malloc((wcslen(exe) + pn + 2) * sizeof(WCHAR));
+			if (np) {
+				wcscpy(np, exe);
+				if (pn > 1) { wcscat(np, L";"); GetEnvironmentVariableW(L"PATH", np + wcslen(np), pn); }
+				SetEnvironmentVariableW(L"PATH", np);
+				free(np);
+			}
+		}
 	}
 	setup_glass();
 	style_titlebar();

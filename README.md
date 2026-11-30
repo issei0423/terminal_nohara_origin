@@ -42,7 +42,17 @@ make
 
 ```
 nterm [-f フォント] [-s サイズ] [-g 列x行] [-t タイトル] [-e コマンド [引数...]]
+nterm --open ファイル [+行]
 ```
+
+`nterm --open` は、nterm の中のシェルから打つと、そのファイルを vim で開き、真ん中（メイン）に重ねます（Windows）。
+vim を閉じる（`:q`）とメインに戻ります。重ねている間も、メインのシェルや AI は止まりません。
+nterm が起動するシェルには、環境変数 `NTERM_HWND`（この窓の番号）が渡され、`nterm.exe` のあるフォルダが PATH の先頭に足されます。
+`--open` はファイルの絶対パス（Git Bash の `/c/...` も可）と、いまのフォルダ・行を窓へ送って終わります。nterm の外で打つと終了コード 1 です。
+開くエディタは、環境変数 `NTERM_EDITOR`、無ければ `nterm.ini` の `editor=`、無ければ PATH の `vim.exe`、
+それも無ければ `C:\Program Files\Git\usr\bin\vim.exe` です（コマンドの後ろに `+行 "パス"` が付きます）。
+`LANG` などが無いときは、エディタにだけ `LANG=C.UTF-8` を渡します（Git の vim が日本語を文字化けさせないため）。
+`NTERM_DUMP_OPEN=パス` を付けて起動すると、重ねたエディタが終わったときの最後の画面をそのファイルに書きます（`tests/open.ps1` が使います）。
 
 ### Windows の設定（nterm.ini）
 
@@ -78,7 +88,7 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 |---|---|
 | 左右の列の幅を変える | 列の境目をドラッグ |
 | 右の列のタブ（端末・AIメモ・グラフ） | タブをクリック |
-| 入力先を右の端末 / メインへ | クリック、または Ctrl+Shift+→ / Ctrl+Shift+← |
+| 入力先を右の端末 / 真ん中へ（vim を重ねている間は vim） | クリック、または Ctrl+Shift+→ / Ctrl+Shift+← |
 | コピー | 選択するだけ。Ctrl+C（選んでいるとき。選んでいなければ中断）、Ctrl+Shift+C、選んだところで右クリック |
 | 貼り付け | Ctrl+V、Ctrl+Shift+V、Shift+Insert、右クリック |
 | 文字サイズ | Ctrl+ホイール、Ctrl+`+` / Ctrl+`-` / Ctrl+0 |
@@ -100,6 +110,7 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 - マウスレポート（X10 / 1002 / 1003 / SGR 1006）、bracketed paste、フォーカスイベント
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
 - 日本語入力（Windows は IMM、X11 は XIM）
+- Windows: `nterm --open ファイル [+行]` で vim を真ん中に重ねる（閉じるとメインに戻る）
 - Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）、左下に「＋ 新しい nterm」（いまのフォルダで新しいウィンドウを開く）。メインのシェルで `cd` すると、左の列・グラフ・AIメモがそのフォルダに切り替わる（OSC 7・OSC 9;9・Git Bash のタイトルから読む）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、コミットのグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
 
 ## 意図的に入れていないもの
