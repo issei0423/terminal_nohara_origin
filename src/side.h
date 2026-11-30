@@ -33,7 +33,16 @@ void side_window_label(int minutes, char *out, size_t n);
 
 /* ---------- AI memo: what a Claude Code or Codex session log says ---------- */
 
-enum { MEMO_THINK = 1, MEMO_TEXT, MEMO_TOOL, MEMO_FAIL };
+enum { MEMO_THINK = 1, MEMO_TEXT, MEMO_TOOL, MEMO_FAIL, MEMO_AGENT, MEMO_AGENT_DONE };
+
+/* MEMO_AGENT (only when MemoState.agents is set): an agent was started.
+ *   name = its id (Claude: the tool_use id; Codex: the spawn_agent call_id),
+ *   text = "<subagent_type or agent_type>" MEMO_SEP "<description or task_name>"
+ * MEMO_AGENT_DONE (only when agents is set): name = the tool_use id, text = "completed" | "failed" |
+ *   "killed" | "stopped". A status we do not know is reported as "completed". The id may be one that
+ *   MEMO_AGENT never announced (a background shell command): ignore it then.
+ * A Claude agent also still produces its MEMO_TOOL ("Agent", description), as before. */
+#define MEMO_SEP ""
 
 /* kind: MEMO_*; when: unix seconds (0 if unknown); name: tool name (MEMO_TOOL / MEMO_FAIL), else "";
  * text: the thought or message (MEMO_THINK / MEMO_TEXT) or the tool's target such as a file name */
@@ -42,6 +51,7 @@ typedef void (*MemoFn)(void *ud, int kind, long long when, const char *name, con
 typedef struct {
 	char id[16][72], name[16][40]; /* recent tool call ids, to name a failure */
 	int next;
+	int agents; /* 0: do not report MEMO_AGENT / MEMO_AGENT_DONE (a frontend that does not know them) */
 } MemoState;
 
 /* one line (NUL terminated) of a session log. Calls fn for each event; returns how many */
@@ -49,6 +59,21 @@ int side_memo_line(const char *line, MemoState *st, MemoFn fn, void *ud);
 
 /* the cwd in a Codex session log's session_meta line. Returns 1 when found */
 int side_codex_cwd(const char *text, char *out, size_t n);
+
+/* a Codex session_meta line: is this session a sub-agent of another? child is 1 then (source.subagent.thread_spawn
+ * is there, or thread_source is "subagent"). The other fields are "" when missing. Returns child */
+typedef struct {
+	int child;
+	char parent[72]; /* parent_thread_id */
+	char role[40];   /* agent_role */
+	char nick[40];   /* agent_nickname */
+	char path[96];   /* agent_path, "/root/<task_name>" */
+} CodexChild;
+int side_codex_child(const char *text, CodexChild *c);
+
+/* a Codex session log (or its tail): did it end with task_complete? Looks at the last line, skipping the
+ * token_count / item_completed lines Codex writes after it. Returns 1 when finished */
+int side_codex_done(const char *text);
 
 /* "2026-11-29T15:42:00.123Z" -> unix seconds, 0 when it does not parse */
 long long side_iso_time(const char *s);
@@ -64,5 +89,49 @@ int side_osc_cwd(const char *s, char *out, size_t n);
 
 /* Git Bash's window title "MINGW64:/c/Users/a" -> "C:\Users\a". Returns 1 on success */
 int side_title_cwd(const char *title, char *out, size_t n);
+
+/* ---------- the commit graph: lanes for a Git Graph style drawing ---------- */
+
+/* input: git log --all --date-order --format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ar -n 1000, one line at a time */
+enum { REF_HEAD = 1, REF_LOCAL, REF_REMOTE, REF_TAG };
+#define GRAPH_MAXPAR 8   /* parents kept per commit (more are dropped) */
+#define GRAPH_MAXREF 12  /* refs kept per commit */
+#define GRAPH_MAXCOL 32  /* columns (lanes) */
+#define GRAPH_COLORS 12  /* colour numbers 0..11, handed out round and round (Git Graph's 12 lane colours) */
+#define GRAPH_MAXSEG 48  /* lines per half row */
+
+typedef struct {
+	char hash[72];
+	char parent[GRAPH_MAXPAR][72];
+	int nparent;
+	struct {
+		int kind;      /* REF_* */
+		char name[64]; /* "HEAD -> main" gives REF_HEAD "main"; "origin/main" REF_REMOTE; "tag: v1" REF_TAG "v1" */
+	} ref[GRAPH_MAXREF];
+	int nref;
+	char subject[200], author[48], ago[40];
+} GitCommit;
+
+/* one line -> c. A ref is REF_REMOTE when it starts with "origin/" or "upstream/" or ends with "/HEAD",
+ * otherwise REF_LOCAL (the line itself does not say). Returns 1 on success, 0 when it has no hash */
+int side_git_commit(const char *line, GitCommit *c);
+
+/* A line in a row, in columns. The row is drawn between a top edge and a bottom edge with the commit's
+ * dot in the middle:  up   = from column "from" on the top edge to column "to" at the dot's height
+ *                     down = from column "from" at the dot's height to column "to" on the bottom edge
+ * A column that only passes by has both up j->j and down j->j. A line joining the dot has "to" (up) or
+ * "from" (down) equal to the dot's column. Colours are lane colours (0..GRAPH_COLORS-1). */
+typedef struct { int from, to, color; } GraphSeg;
+
+typedef struct {
+	int col, color;  /* the dot */
+	int ncols;       /* columns in use in this row, 1 or more: the width to reserve */
+	int cut;         /* 1 when a parent is not in the list (the line ends at the dot) or lanes ran out */
+	int nup, ndown;
+	GraphSeg up[GRAPH_MAXSEG], down[GRAPH_MAXSEG];
+} GraphRow;
+
+/* commits c[0..n) in git's order (children before parents) -> rows[0..n). Returns the widest ncols */
+int side_graph_layout(const GitCommit *c, int n, GraphRow *rows);
 
 #endif

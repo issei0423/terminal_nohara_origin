@@ -31,16 +31,30 @@ jobs:
         shell: pwsh
         run: ./tests/smoke.ps1 -Expect RED_TEXT,日本語テスト -Cmd 'powershell.exe -NoProfile -Command "Write-Host -ForegroundColor Red RED_TEXT; Write-Host 日本語テスト"'
 
+      - name: Open test - vim over the main column (nterm --open)
+        shell: pwsh
+        run: ./tests/open.ps1
+
+      - name: Graph tab - Git Graph table, live updates, clicks
+        shell: pwsh
+        run: ./tests/graph.ps1 -ShotDir shots/graph
+
+      - name: Agents - left column tree (Claude Code and Codex logs)
+        shell: pwsh
+        run: ./tests/agents.ps1 -ShotDir shots/agents
+
       - name: Screenshot
         if: matrix.compiler == 'msvc'
         shell: pwsh
         run: ./tests/screenshot.ps1
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: nterm-${{ matrix.compiler }}
           path: |
             nterm.exe
             nterm.ini
             screenshot.png
+            shots
           if-no-files-found: ignore

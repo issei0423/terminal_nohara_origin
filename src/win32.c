@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <imm.h>
 #include <shellapi.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,11 +32,15 @@
 #define WM_PTY       (WM_APP + 1)
 #define WM_CHILDEXIT (WM_APP + 2)
 #define WM_GRAPH     (WM_APP + 3) /* git log output is ready */
+#define WM_DIFF      (WM_APP + 4) /* git show output is ready */
+#define WM_GITCHG    (WM_APP + 5) /* something changed under .git */
+#define WM_DETAIL    (WM_APP + 6) /* the details of a clicked commit are ready */
 #define TIMER_DRAW   1
 #define TIMER_BLINK  2
 #define TIMER_SIDE   3 /* re-read the side column data */
 #define TIMER_GRAPH  4 /* look for changes in .git */
 #define TIMER_MEMO   5 /* follow the AI session log */
+#define OPEN_MAGIC   0x4e544f50 /* WM_COPYDATA from "nterm --open": cwd, path, line */
 
 typedef void *PCON;
 typedef HRESULT (WINAPI *CreatePC_t)(COORD, HANDLE, HANDLE, DWORD, PCON *);
@@ -69,7 +74,7 @@ static const Theme themes[] = {
 };
 
 static struct {
-	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH], sideshell[MAX_PATH];
+	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH], sideshell[MAX_PATH], editor[MAX_PATH];
 	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
 	int left, right; /* side column widths, per mille of the window */
 	unsigned c[16], fg, bg, cursor, sel, bar;
@@ -180,6 +185,7 @@ static void load_settings(void)
 	if (!cfg.jpfont[0]) pick_font(cfg.jpfont, jpfonts);
 	INI_STR(L"shell", L"", cfg.shell, MAX_PATH);
 	INI_STR(L"side_shell", L"powershell.exe -NoLogo", cfg.sideshell, MAX_PATH);
+	INI_STR(L"editor", L"", cfg.editor, MAX_PATH);
 	cfg.size = INI_INT(L"size", 12);
 	cfg.pad = INI_INT(L"padding", 8);
 	cfg.opacity = INI_INT(L"opacity", 100);
@@ -259,8 +265,9 @@ typedef struct {
 
 /* one window = one project. The main terminal sits between two side columns; the right column
  * has tabs: a second terminal, the AI memo and the commit graph (a terminal fed by git log) */
-static Pane *mainp, *rtermp, *graphp, *thinkp, *toolp; /* thinkp / toolp: the AI memo tab */
-#define NPANES 5
+static Pane *mainp, *rtermp, *diffp, *thinkp, *toolp; /* thinkp / toolp: the AI memo tab */
+static Pane *edp; /* the editor (vim) laid over the main column by "nterm --open"; NULL when closed */
+#define NPANES 6
 static Pane *focusp; /* gets the keyboard */
 static Pane *DP;     /* the pane being drawn */
 static Pane *selp;   /* the pane of the last mouse selection */
@@ -271,7 +278,7 @@ static int nextid = 1;
 static HWND hwnd;
 static HDC memdc;
 static HBITMAP membmp;
-static HFONT font[2], jpfont[2], uifont, uibold;
+static HFONT font[2], jpfont[2], uifont, uibold, gfont; /* gfont: the commit list */
 static int cw, ch, ascent, ww, wh, pad, dpi = 96, fontsize;
 static int mx, mw; /* main column: x and width in pixels; left is [0,mx), right is [mx+mw,ww) */
 static int lay_l, lay_r, dragging; /* side widths (per mille); divider being dragged: 1 left, 2 right */
@@ -468,7 +475,7 @@ static void present(HDC dc, int x0, int y0, int x1, int y1)
 
 static Pane *findpane(int id)
 {
-	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	Pane *ps[NPANES] = { mainp, rtermp, diffp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++)
 		if (ps[i] && ps[i]->id == id) return ps[i];
 	return NULL;
@@ -530,7 +537,7 @@ static DWORD WINAPI waiter(LPVOID arg)
 	return 0;
 }
 
-static int spawn(Pane *tb, const WCHAR *cmd)
+static int spawn(Pane *tb, const WCHAR *cmd, const WCHAR *dir)
 {
 	HANDLE inR, inW, outR, outW;
 	if (!CreatePipe(&inR, &inW, NULL, 0)) return 0;
@@ -554,7 +561,7 @@ static int spawn(Pane *tb, const WCHAR *cmd)
 		return 0;
 	WCHAR *line = _wcsdup(cmd); /* CreateProcessW may modify it */
 	BOOL ok = CreateProcessW(NULL, line, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
-	                         NULL, NULL, &si.StartupInfo, &pi);
+	                         NULL, dir, &si.StartupInfo, &pi);
 	free(line);
 	DeleteProcThreadAttributeList(si.lpAttributeList);
 	HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
@@ -608,6 +615,9 @@ static void loadfonts(void)
 	                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 	uifont = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 	                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+	if (gfont) DeleteObject(gfont);
+	gfont = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+	                    OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 	memset(cov, 0, sizeof cov);
 
 	HDC tmp = CreateCompatibleDC(NULL);
@@ -1110,6 +1120,113 @@ static int drawusage(const WCHAR *name, int have, const Usage *u, long long at, 
 	return y + gap;
 }
 
+/* ---------- the agents (係) of the followed AI session: a tree in the left column under the usage ---------- */
+
+#define MAXAG 48
+typedef struct {
+	char id[100], kind[48], desc[120], thread[48]; /* thread: a Codex child's thread id */
+	long long start, end;                          /* unix seconds; end = 0 while it runs */
+	int state;                                     /* 0 running, 1 done, 2 failed */
+} Agent;
+static struct { Agent a[MAXAG]; int n, who, phase; } ag; /* who: 1 Claude, 2 Codex (whose log the AI memo follows), 0 none */
+
+static void aa_disc(float cx, float cy, float r, float ri, uint32_t rgb, RECT clip);
+
+static void fmtelapsed(long long s, WCHAR *out, int n)
+{
+	if (s < 0) s = 0;
+	if (s < 60) _snwprintf(out, n, L"%llds", s);
+	else if (s < 3600) _snwprintf(out, n, L"%lldm", s / 60);
+	else _snwprintf(out, n, L"%lldh%lldm", s / 3600, s % 3600 / 60);
+	out[n - 1] = 0;
+}
+
+static int ag_running(void)
+{
+	int k = 0;
+	for (int i = 0; i < ag.n; i++) k += ag.a[i].state == 0;
+	return k;
+}
+
+/* the root (Claude / Codex) and one line per agent: ● running (yellow, pulsing), a green check when done, a red cross when
+ * it failed. The newest agents stay when the room is short */
+static void drawagents(int x, int y, int w, int ybot)
+{
+	int lh = MulDiv(18, dpi, 96), g = MulDiv(12, dpi, 96), r4 = MulDiv(4, dpi, 96);
+	if (!ag.who || ybot - y < lh * 3) return;
+	uint32_t muted = mix(cfg.fg, cfg.bar, 68), line = mix(cfg.c[8], cfg.bar, 60);
+	long long now = (long long)time(NULL);
+	WCHAR t[64];
+	RECT clip = { x, y, x + w, ybot };
+	sidetext(L"係", x, y, w, lh, uifont, mix(cfg.fg, cfg.bar, 55), DT_LEFT);
+	y += lh + g / 3;
+	int run = ag_running();
+	sidetext(ag.who == 1 ? L"Claude" : L"Codex", x, y, w, lh, uibold, cfg.fg, DT_LEFT);
+	if (ag.n) {
+		_snwprintf(t, 64, run ? L"%d 動いている" : L"%d 件", run ? run : ag.n);
+		t[63] = 0;
+		sidetext(t, x, y, w, lh, uifont, run ? cfg.c[3] : muted, DT_RIGHT);
+	}
+	y += lh;
+	int cap = (ybot - y) / lh, first = 0, hidden = 0;
+	if (ag.n == 0) {
+		sidetext(L"まだありません", x + lh, y, w - lh, lh, uifont, muted, DT_LEFT);
+		return;
+	}
+	if (cap < 1) return;
+	if (ag.n > cap) { int shown = cap > 1 ? cap - 1 : 0; first = ag.n - shown; hidden = first; }
+	int rows = ag.n - first + (hidden ? 1 : 0), row = 0;
+	int cx = x + lh / 2 - MulDiv(2, dpi, 96), stub = MulDiv(8, dpi, 96);
+	if (hidden) {
+		fillrect(cx, y, 1, lh / 2 + 1, line);
+		_snwprintf(t, 64, L"… 古い %d 件", hidden);
+		t[63] = 0;
+		sidetext(t, cx + stub + MulDiv(6, dpi, 96), y, w - lh, lh, uifont, muted, DT_LEFT);
+		row++;
+	}
+	for (int i = first; i < ag.n; i++, row++) {
+		const Agent *a = &ag.a[i];
+		int top = y + row * lh, mid = top + lh / 2, last = row == rows - 1;
+		fillrect(cx, top, 1, last ? lh / 2 + 1 : lh, line);
+		fillrect(cx, mid, stub, 1, line);
+		int ix = cx + stub + MulDiv(7, dpi, 96);
+		uint32_t col = a->state == 0 ? (ag.phase ? cfg.c[3] : mix(cfg.c[3], cfg.bar, 45)) : a->state == 1 ? cfg.c[2] : cfg.c[1];
+		if (a->state == 0) {
+			GdiFlush();
+			aa_disc((float)ix, (float)mid, (float)r4 - .5f, 0.f, col, clip);
+		} else {
+			HPEN pen = CreatePen(PS_SOLID, MulDiv(2, dpi, 96) > 1 ? MulDiv(2, dpi, 96) : 1, cref(col));
+			HGDIOBJ op = SelectObject(memdc, pen);
+			int s = r4 - 1;
+			if (a->state == 1) { /* a check */
+				MoveToEx(memdc, ix - s, mid, NULL); LineTo(memdc, ix - s / 3, mid + s); LineTo(memdc, ix + s + 1, mid - s);
+			} else { /* a cross */
+				MoveToEx(memdc, ix - s, mid - s, NULL); LineTo(memdc, ix + s + 1, mid + s + 1);
+				MoveToEx(memdc, ix + s, mid - s, NULL); LineTo(memdc, ix - s - 1, mid + s + 1);
+			}
+			SelectObject(memdc, op);
+			DeleteObject(pen);
+		}
+		/* the elapsed time on the right, the kind in bold, then the description */
+		WCHAR el[24], kd[48], ds[120];
+		fmtelapsed((a->end ? a->end : now) - a->start, el, 24);
+		SIZE se, sk;
+		SelectObject(memdc, uifont);
+		GetTextExtentPoint32W(memdc, el, (int)wcslen(el), &se);
+		sidetext(el, x, top, w, lh, uifont, muted, DT_RIGHT);
+		u2w(a->kind[0] ? a->kind : "agent", kd, 48);
+		SelectObject(memdc, uibold);
+		GetTextExtentPoint32W(memdc, kd, (int)wcslen(kd), &sk);
+		int tx = ix + r4 + MulDiv(6, dpi, 96), room = x + w - (int)se.cx - MulDiv(8, dpi, 96) - tx;
+		if (room < 8) continue;
+		if (sk.cx > room) sk.cx = room;
+		sidetext(kd, tx, top, (int)sk.cx, lh, uibold, a->state == 2 ? cfg.c[1] : cfg.fg, DT_LEFT);
+		u2w(a->desc, ds, 120);
+		if (ds[0] && room - (int)sk.cx > MulDiv(24, dpi, 96))
+			sidetext(ds, tx + (int)sk.cx + MulDiv(8, dpi, 96), top, room - (int)sk.cx - MulDiv(8, dpi, 96), lh, uifont, muted, DT_LEFT);
+	}
+}
+
 static RECT newbtn; /* the "new nterm" button in the left column; empty when not drawn */
 
 static void drawleft(int w)
@@ -1132,6 +1249,10 @@ static void drawleft(int w)
 	y = drawusage(L"Codex", side.hcodex, &side.codex, 0, x, y, iw);
 	/* bottom left: open another nterm in this folder. Hidden when the usage would be covered */
 	int bh = MulDiv(30, dpi, 96), by = wh - g - bh;
+	if (ag.who && by - g > y + lh * 3) { /* the agents fill what is left between the usage and the button */
+		fillrect(x, y, iw, 1, mix(cfg.c[8], cfg.bar, 35));
+		drawagents(x, y + g, iw, by - g);
+	}
 	if (by >= y) {
 		SetRect(&newbtn, x, by, x + iw, by + bh);
 		fillrect(x, by, iw, bh, mix(cfg.c[8], cfg.bar, 22));
@@ -1148,13 +1269,15 @@ static int divw(void) { return MulDiv(1, dpi, 96) ? MulDiv(1, dpi, 96) : 1; }
 /* ---------- right column ---------- */
 
 static const WCHAR *const rtabname[3] = { L"端末", L"AIメモ", L"グラフ" };
+static int gdiff_open; /* the graph tab shows a file's diff under the table (see the graph tab below) */
 
 static int visible(const Pane *p)
 {
 	if (!p) return 0;
-	if (p == mainp) return 1;
+	if (p == mainp) return !edp; /* the editor covers the main column */
+	if (p == edp) return 1;
 	return rvis && ((p == rtermp && rtab == 0) || ((p == thinkp || p == toolp) && rtab == 1) ||
-	               (p == graphp && rtab == 2));
+	               (p == diffp && rtab == 2 && gdiff_open));
 }
 
 /* the right column's x (after the divider) */
@@ -1171,7 +1294,10 @@ static int tabat(int px, int py)
 static void drawtabs(int x0, int w)
 {
 	int acc = MulDiv(2, dpi, 96);
-	fillrect(x0, 0, w, tbh, cfg.bar);
+	/* a strip that is not exactly the bar or background color is never made see-through by glass, and the labels
+	 * of the tabs that are not selected are bright enough to read over a light desktop */
+	uint32_t strip = mix(cfg.fg, cfg.bar, 8);
+	fillrect(x0, 0, w, tbh, strip);
 	SetTextAlign(memdc, TA_LEFT | TA_TOP);
 	for (int i = 0; i < 3; i++) {
 		int x = x0 + w * i / 3, tw = x0 + w * (i + 1) / 3 - x;
@@ -1179,7 +1305,7 @@ static void drawtabs(int x0, int w)
 			fillrect(x, 0, tw, tbh, cfg.bg);
 			fillrect(x, 0, tw, acc, cfg.cursor); /* accent line */
 		}
-		sidetext(rtabname[i], x, 0, tw, tbh, uifont, i == rtab ? cfg.fg : cfg.c[8], DT_CENTER);
+		sidetext(rtabname[i], x, 0, tw, tbh, uifont, i == rtab ? cfg.fg : mix(cfg.fg, strip, 72), DT_CENTER);
 	}
 	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 }
@@ -1240,6 +1366,606 @@ static void drawframe(Pane *p)
 	p->lastcy = -1;
 }
 
+/* ---------- the commit graph tab: a table like VS Code's Git Graph (mhutchie.git-graph) ---------- */
+
+/* Columns: Graph | Description | Date | Author | Commit. The commits come from `git log --all` (graph_thread below), the
+ * lanes from side_graph_layout (side.c). Lines and dots are blended into the pixels by hand so that curves are smooth.
+ * Clicking a row opens a "commit details" band right under it (the rows below move down): the message on one side,
+ * the changed files as a tree on the other. Clicking a file opens its diff in diffp, a terminal without a process,
+ * in the lower part of the tab. The first row is "Uncommitted Changes (N)" when the work tree has changes. */
+
+typedef struct { char st, untracked; int add, del; char path[300]; } GFile;       /* st: A M D R (C T U are shown as M) */
+typedef struct { int depth, fi; WCHAR name[160]; } GTree;              /* a line of the file tree; fi < 0: a folder */
+
+static GitCommit *gcm;    /* the commits, newest first (heap) */
+static GraphRow *grw;     /* their lanes (heap) */
+static int gn, gcols;     /* rows, and the widest lane count */
+static GFile *gunf;       /* the changed files of the work tree (git status) */
+static int gunc;          /* how many; 0: no "Uncommitted Changes" row */
+static WCHAR gmsg[400];   /* what to say instead of a table (not a repository, no commits, git missing) */
+static char gsel[72];     /* the open commit ("*": the uncommitted row); kept when the list is read again */
+static int gscroll;       /* pixels the rows are scrolled */
+static int ghover = -1;   /* the row under the mouse */
+static int gfocus;        /* the last click was in the graph: Esc closes the band / the diff */
+static int gdiff_open;    /* the diff area is shown below the table */
+static char gdiff_path[300];
+static RECT grect, ghead; /* the table (header row included) and the diff's heading (client coordinates) */
+static struct {           /* the details of the open commit */
+	char hash[72];
+	int ok;               /* loaded */
+	WCHAR *info;          /* "Commit: ...\nParents: ..." */
+	GFile *f; int nf;
+	GTree *t; int nt, tcap;
+} gdet;
+
+static int growh(void) { int a = MulDiv(24, dpi, 96); return ch > a ? ch : a; }
+static int gcolw(void) { return MulDiv(16, dpi, 96); }
+static int gnrows(void) { return gn + (gunc > 0); }
+
+/* the row (0 = uncommitted when there is one) of the open commit, or -1 */
+static int gselrow(void)
+{
+	if (!gsel[0]) return -1;
+	if (gsel[0] == '*') return gunc > 0 ? 0 : -1;
+	for (int i = 0; i < gn; i++)
+		if (!strcmp(gcm[i].hash, gsel)) return i + (gunc > 0);
+	return -1;
+}
+
+/* Git Graph's default lane colors */
+static uint32_t lanecolor(int i)
+{
+	static const uint32_t gg[12] = { 0x0085d9, 0xd9008f, 0x00d90a, 0xd98500, 0xa300d9, 0xff0000,
+	                                 0x00d9cc, 0xe138e8, 0x85d900, 0xdc5b23, 0x6f24d6, 0xffcc00 };
+	return gg[(i % 12 + 12) % 12];
+}
+
+/* blend rgb into the pixel at (x, y) by cov (0..1), inside clip */
+static void aa_put(int x, int y, uint32_t rgb, float cov, const RECT *c)
+{
+	if (cov <= 0.f || x < c->left || x >= c->right || y < c->top || y >= c->bottom) return;
+	uint32_t *d = &pix[(size_t)y * ww + x], o = 0;
+	int a = (int)(cov * 256.f + 0.5f);
+	if (a > 256) a = 256;
+	for (int s = 0; s <= 16; s += 8) {
+		int dc = (int)(*d >> s & 255), sc = (int)(rgb >> s & 255);
+		o |= (uint32_t)((dc * (256 - a) + sc * a) >> 8) << s;
+	}
+	*d = o;
+}
+
+static RECT clipto(RECT c, int l, int t, int r, int b)
+{
+	if (c.left < l) c.left = l;
+	if (c.top < t) c.top = t;
+	if (c.right > r) c.right = r;
+	if (c.bottom > b) c.bottom = b;
+	if (c.left < 0) c.left = 0;
+	if (c.top < 0) c.top = 0;
+	if (c.right > ww) c.right = ww;
+	if (c.bottom > wh) c.bottom = wh;
+	return c;
+}
+
+static float segdist(float px, float py, float ax, float ay, float bx, float by)
+{
+	float vx = bx - ax, vy = by - ay, wx = px - ax, wy = py - ay, l2 = vx * vx + vy * vy;
+	float t = l2 > 0.f ? (wx * vx + wy * vy) / l2 : 0.f;
+	if (t < 0.f) t = 0.f;
+	if (t > 1.f) t = 1.f;
+	float dx = wx - t * vx, dy = wy - t * vy;
+	return sqrtf(dx * dx + dy * dy);
+}
+
+/* a line of half width hw along the points pt[0..n) (x, y pairs), cut flat at clip's top and bottom so that the
+ * pieces of one lane in consecutive rows meet without a seam */
+static void aa_path(const float *pt, int n, float hw, uint32_t rgb, RECT clip)
+{
+	float x0 = pt[0], x1 = pt[0];
+	for (int i = 1; i < n; i++) {
+		if (pt[2 * i] < x0) x0 = pt[2 * i];
+		if (pt[2 * i] > x1) x1 = pt[2 * i];
+	}
+	RECT c = clipto(clip, (int)floorf(x0 - hw - 1.f), clip.top, (int)ceilf(x1 + hw + 1.f), clip.bottom);
+	for (int y = c.top; y < c.bottom; y++)
+		for (int x = c.left; x < c.right; x++) {
+			float px = (float)x + .5f, py = (float)y + .5f, best = 1e9f;
+			for (int k = 0; k + 1 < n; k++) {
+				float d = segdist(px, py, pt[2 * k], pt[2 * k + 1], pt[2 * k + 2], pt[2 * k + 3]);
+				if (d < best) best = d;
+			}
+			aa_put(x, y, rgb, hw + .5f - best, &c);
+		}
+}
+
+/* a filled dot, or a ring when ri > 0 */
+static void aa_disc(float cx, float cy, float r, float ri, uint32_t rgb, RECT clip)
+{
+	RECT c = clipto(clip, (int)floorf(cx - r - 1.f), (int)floorf(cy - r - 1.f), (int)ceilf(cx + r + 1.f), (int)ceilf(cy + r + 1.f));
+	for (int y = c.top; y < c.bottom; y++)
+		for (int x = c.left; x < c.right; x++) {
+			float dx = (float)x + .5f - cx, dy = (float)y + .5f - cy, d = sqrtf(dx * dx + dy * dy), cov = r + .5f - d;
+			if (ri > 0.f && d - ri + .5f < cov) cov = d - ri + .5f;
+			aa_put(x, y, rgb, cov, &c);
+		}
+}
+
+/* one lane line from (xa, ya) to (xb, yb) (ya < yb): straight, or Git Graph's "rounded" Bezier with vertical
+ * tangents at both ends when it changes column. It stops flat at the rows ya..yb */
+static void lane_line(float xa, float ya, float xb, float yb, uint32_t rgb, float hw, RECT clip)
+{
+	float pt[2 * 17];
+	int n = 2;
+	pt[0] = xa; pt[1] = ya;
+	if (xa == xb) {
+		pt[2] = xb; pt[3] = yb;
+	} else {
+		float d = (yb - ya) * 0.8f;
+		n = 17;
+		for (int i = 0; i < 17; i++) { /* cubic Bezier: (xa, ya) (xa, ya + d) (xb, yb - d) (xb, yb) */
+			float t = (float)i / 16.f, u = 1.f - t;
+			pt[2 * i] = u * u * u * xa + 3.f * u * u * t * xa + 3.f * u * t * t * xb + t * t * t * xb;
+			pt[2 * i + 1] = u * u * u * ya + 3.f * u * u * t * (ya + d) + 3.f * u * t * t * (yb - d) + t * t * t * yb;
+			if (pt[2 * i + 1] < ya) pt[2 * i + 1] = ya;
+			if (pt[2 * i + 1] > yb) pt[2 * i + 1] = yb;
+		}
+	}
+	aa_path(pt, n, hw, rgb, clipto(clip, clip.left, (int)ya, clip.right, (int)yb));
+}
+
+/* ---- layout of the table ---- */
+
+typedef struct {
+	int x, y, w, h;                    /* the table */
+	int lanel, laner, tx, tr;          /* lanes' left / right, text area's left / right */
+	int xdesc, descw, xdate, wdate, xauth, wauth, xcom, wcom; /* columns (w = 0: hidden) */
+} GLay;
+
+static void glay(GLay *L)
+{
+	int g = MulDiv(8, dpi, 96), sbw = MulDiv(4, dpi, 96);
+	int w = grect.right - grect.left, lanes = gcols, m = gcolw() ? (w * 38 / 100) / gcolw() : 1;
+	if (lanes > m) lanes = m;
+	if (lanes < 1) lanes = 1;
+	if (lanes < 3 && m >= 3) lanes = 3; /* room for the "Graph" heading */
+	L->x = grect.left; L->y = grect.top; L->w = w; L->h = grect.bottom - grect.top;
+	L->lanel = L->x + g;
+	L->laner = L->lanel + lanes * gcolw();
+	L->tx = L->laner + g;
+	L->tr = L->x + w - g - sbw;
+	int avail = L->tr - L->tx, mind = MulDiv(170, dpi, 96);
+	int wd = MulDiv(118, dpi, 96), wa = MulDiv(100, dpi, 96), wc = MulDiv(66, dpi, 96);
+	/* hide Date first, then Author, then Commit, when the description would get too narrow */
+	int sd = 1, sa = 1, sc = 1;
+	if (avail - (wd + wa + wc) < mind) sd = 0;
+	if (avail - (sd * wd + wa + wc) < mind) sa = 0;
+	if (avail - (sd * wd + sa * wa + wc) < mind) sc = 0;
+	L->wcom = sc ? wc : 0; L->wauth = sa ? wa : 0; L->wdate = sd ? wd : 0;
+	L->descw = avail - L->wcom - L->wauth - L->wdate;
+	L->xdesc = L->tx;
+	L->xdate = L->xdesc + L->descw;
+	L->xauth = L->xdate + L->wdate;
+	L->xcom = L->xauth + L->wauth;
+}
+
+static const WCHAR *gband_text(void) { return gdet.ok && gdet.info ? gdet.info : L"読み込み中…"; }
+
+typedef struct { int x, y, w, h, lx, ly, lw, lh, tx, ty, tw, th, linh; } GBand;
+
+/* the band under a row: where the text and the file tree go (by = the band's top) */
+static void band_rects(const GLay *L, int by, GBand *b)
+{
+	int pd = MulDiv(10, dpi, 96), bx = L->tx - MulDiv(2, dpi, 96), bw = L->tr - bx + MulDiv(4, dpi, 96);
+	int side = bw >= MulDiv(560, dpi, 96); /* wide enough for the text and the tree side by side */
+	b->linh = MulDiv(20, dpi, 96);
+	b->x = bx; b->y = by; b->w = bw;
+	b->lx = bx + pd; b->ly = by + pd;
+	b->lw = (side ? bw / 2 : bw) - 2 * pd;
+	RECT r = { 0, 0, b->lw > 10 ? b->lw : 10, 0 };
+	HGDIOBJ old = memdc ? SelectObject(memdc, uifont) : NULL;
+	b->lh = b->linh * 3;
+	if (memdc && DrawTextW(memdc, gband_text(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX)) b->lh = r.bottom + MulDiv(2, dpi, 96);
+	if (old) SelectObject(memdc, old);
+	b->th = gdet.ok ? gdet.nt * b->linh : 0;
+	if (side) {
+		b->tx = bx + bw / 2 + pd / 2; b->ty = by + pd; b->tw = bw / 2 - pd - pd / 2;
+		b->h = pd * 2 + (b->lh > b->th ? b->lh : b->th);
+	} else {
+		b->tx = bx + pd; b->ty = by + pd + b->lh + (b->th ? pd : 0); b->tw = bw - 2 * pd;
+		b->h = pd * 2 + b->lh + (b->th ? pd + b->th : 0);
+	}
+}
+
+static int gbandh(const GLay *L)
+{
+	GBand b;
+	band_rects(L, 0, &b);
+	return b.h;
+}
+
+/* y of row k's top within the rows area (the band under the open row pushes the later rows down) */
+static int growtop(int k, int ke, int hb) { return k * growh() + (ke >= 0 && k > ke ? hb : 0); }
+
+static int gcontent_h(const GLay *L)
+{
+	int ke = gselrow();
+	return gnrows() * growh() + (ke >= 0 ? gbandh(L) : 0);
+}
+
+static void graph_clamp(void)
+{
+	GLay L;
+	glay(&L);
+	int max = gcontent_h(&L) - (L.h - growh());
+	if (max < 0) max = 0;
+	gscroll = clampi(gscroll, 0, max);
+}
+
+/* ---- ref labels: the lane color's frame, an icon cell, the name; a local branch also shows its "origin" ---- */
+
+static void gicon(int kind, int x, int y, int s, uint32_t col)
+{
+	int u = s / 8 > 0 ? s / 8 : 1, cx = x + s / 2, cy = y + s / 2;
+	HPEN pen = CreatePen(PS_SOLID, u > 1 ? u : 1, cref(col));
+	HGDIOBJ op = SelectObject(memdc, pen), ob = SelectObject(memdc, GetStockObject(NULL_BRUSH));
+	if (kind == REF_TAG) { /* a luggage tag */
+		POINT p[5] = { { cx - 3 * u, cy - 3 * u }, { cx + 1 * u, cy - 3 * u }, { cx + 4 * u, cy }, { cx + 1 * u, cy + 3 * u }, { cx - 3 * u, cy + 3 * u } };
+		Polygon(memdc, p, 5);
+		Ellipse(memdc, cx - 2 * u, cy - u, cx - u + 1, cy);
+	} else { /* a branch: two dots on a line, and one beside it joined by a short line */
+		MoveToEx(memdc, cx - 2 * u, cy - 3 * u, NULL); LineTo(memdc, cx - 2 * u, cy + 3 * u);
+		MoveToEx(memdc, cx + 2 * u, cy - 2 * u, NULL); LineTo(memdc, cx + 2 * u, cy - u); LineTo(memdc, cx - 2 * u, cy + u);
+		Ellipse(memdc, cx - 3 * u, cy - 4 * u, cx - u + 1, cy - 2 * u);
+		Ellipse(memdc, cx - 3 * u, cy + 2 * u, cx - u + 1, cy + 4 * u);
+		Ellipse(memdc, cx + u, cy - 3 * u, cx + 3 * u + 1, cy - u);
+	}
+	SelectObject(memdc, ob);
+	SelectObject(memdc, op);
+	DeleteObject(pen);
+}
+
+typedef struct { const char *name; const char *remote; int kind, bold; } GRef;
+
+/* the labels of one commit, merged the way Git Graph does it. Returns how many */
+static int grefs(const GitCommit *c, GRef *out, int max)
+{
+	int used[GRAPH_MAXREF] = { 0 }, n = 0;
+	for (int pass = 0; pass < 3; pass++)
+		for (int k = 0; k < c->nref && n < max; k++) {
+			int kind = c->ref[k].kind;
+			const char *nm = c->ref[k].name;
+			if (used[k]) continue;
+			if (pass == 0 && kind != REF_HEAD) continue;
+			if (pass == 1 && kind != REF_LOCAL) continue;
+			if (pass == 2 && kind != REF_REMOTE && kind != REF_TAG) continue;
+			used[k] = 1;
+			if (kind == REF_REMOTE) { /* origin/HEAD is not shown */
+				size_t l = strlen(nm);
+				if (l > 5 && !strcmp(nm + l - 5, "/HEAD")) continue;
+			}
+			out[n].name = nm; out[n].remote = NULL;
+			out[n].kind = kind == REF_TAG ? REF_TAG : kind == REF_REMOTE ? REF_REMOTE : REF_LOCAL;
+			out[n].bold = kind == REF_HEAD;
+			if (kind == REF_HEAD || kind == REF_LOCAL) {
+				for (int j = 0; j < c->nref; j++) { /* the same branch on a remote */
+					const char *rn = c->ref[j].name;
+					if (c->ref[j].kind != REF_REMOTE || used[j]) continue;
+					const char *sl = strchr(rn, '/');
+					if (sl && !strcmp(sl + 1, nm)) { out[n].remote = rn; used[j] = 1; break; }
+				}
+			}
+			n++;
+		}
+	return n;
+}
+
+/* draws one label (when draw), returns its width */
+static int drawref(const GRef *r, uint32_t lc, int x, int y, int lh, int maxw, int draw)
+{
+	WCHAR wn[80], wr[40] = L"";
+	int px = MulDiv(5, dpi, 96), cell = lh, rad = MulDiv(7, dpi, 96);
+	SIZE s, s2 = { 0, 0 };
+	u2w(r->name, wn, 80);
+	SelectObject(memdc, r->bold ? uibold : uifont);
+	GetTextExtentPoint32W(memdc, wn, (int)wcslen(wn), &s);
+	if (r->remote) {
+		const char *sl = strchr(r->remote, '/');
+		char rem[40];
+		size_t k = sl ? (size_t)(sl - r->remote) : 0;
+		if (k >= sizeof rem) k = sizeof rem - 1;
+		memcpy(rem, r->remote, k);
+		rem[k] = 0;
+		u2w(rem, wr, 40);
+		SelectObject(memdc, uifont);
+		GetTextExtentPoint32W(memdc, wr, (int)wcslen(wr), &s2);
+	}
+	int lw = cell + px + (int)s.cx + px + (r->remote ? (int)s2.cx + 2 * px : 0);
+	if (lw > maxw && r->remote) { /* tight: the "origin" part goes first */
+		GRef nr = *r;
+		nr.remote = NULL;
+		return drawref(&nr, lc, x, y, lh, maxw, draw);
+	}
+	if (lw > maxw) lw = maxw;
+	if (!draw || lw < cell + px + 4) return lw;
+	int bgl = (int)(((lc >> 16 & 255) * 299 + (lc >> 8 & 255) * 587 + (lc & 255) * 114) / 1000);
+	uint32_t ic = bgl > 150 ? 0x202020 : 0xffffff, body = mix(lc, cfg.bg, 16), rem = mix(lc, cfg.bg, 8);
+	int nameend = x + lw - (r->remote ? (int)s2.cx + 2 * px : 0);
+	HRGN rg = CreateRoundRectRgn(x, y, x + lw + 1, y + lh + 1, rad, rad);
+	SaveDC(memdc);
+	ExtSelectClipRgn(memdc, rg, RGN_AND);
+	fillrect(x, y, lw, lh, body);
+	if (r->remote) fillrect(nameend, y, x + lw - nameend, lh, rem);
+	fillrect(x, y, cell, lh, lc);
+	if (r->remote) fillrect(nameend, y, 1, lh, lc);
+	RestoreDC(memdc, -1);
+	DeleteObject(rg);
+	gicon(r->kind, x, y, cell, ic);
+	HPEN pen = CreatePen(r->kind == REF_REMOTE && !r->remote ? PS_DOT : PS_SOLID, 1, cref(lc));
+	HGDIOBJ op = SelectObject(memdc, pen), ob = SelectObject(memdc, GetStockObject(NULL_BRUSH));
+	RoundRect(memdc, x, y, x + lw, y + lh, rad, rad);
+	SelectObject(memdc, ob);
+	SelectObject(memdc, op);
+	DeleteObject(pen);
+	sidetext(wn, x + cell + px, y, nameend - (x + cell + px) - px, lh, r->bold ? uibold : uifont, cfg.fg, DT_LEFT);
+	if (r->remote) sidetext(wr, nameend + px, y, x + lw - nameend - 2 * px, lh, uifont, mix(cfg.fg, cfg.bg, 60), DT_LEFT);
+	return lw;
+}
+
+/* ---- drawing ---- */
+
+static uint32_t grow_bg(int k)
+{
+	int off = gunc > 0;
+	if (gsel[0] && ((gsel[0] == '*' && off && k == 0) || (gsel[0] != '*' && k - off >= 0 && k - off < gn && !strcmp(gcm[k - off].hash, gsel))))
+		return cfg.sel;
+	if (k == ghover) return mix(cfg.fg, cfg.bg, 9);
+	return cfg.bg;
+}
+
+static void drawband(const GLay *L, int by)
+{
+	GBand b;
+	WCHAR t[40];
+	band_rects(L, by, &b);
+	SelectObject(memdc, uifont);
+	SetTextColor(memdc, cref(cfg.fg));
+	{
+		RECT r = { b.lx, b.ly, b.lx + b.lw, b.ly + b.lh };
+		DrawTextW(memdc, gband_text(), -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+	}
+	if (!gdet.ok) return;
+	uint32_t muted = mix(cfg.fg, cfg.bg, 62);
+	int ind = MulDiv(14, dpi, 96);
+	for (int i = 0; i < gdet.nt; i++) {
+		const GTree *tl = &gdet.t[i];
+		int y = b.ty + i * b.linh, x = b.tx + tl->depth * ind;
+		if (tl->fi < 0) {
+			sidetext(L"▾", x, y, ind, b.linh, uifont, muted, DT_LEFT);
+			sidetext(tl->name, x + ind, y, b.tw - tl->depth * ind - ind, b.linh, uifont, cfg.fg, DT_LEFT);
+			continue;
+		}
+		const GFile *f = &gdet.f[tl->fi];
+		uint32_t sc = f->st == 'A' ? cfg.c[2] : f->st == 'D' ? cfg.c[1] : f->st == 'R' ? cfg.c[4] : cfg.c[3];
+		int statw = 0;
+		t[0] = (WCHAR)f->st; t[1] = 0;
+		sidetext(t, x, y, ind, b.linh, uibold, sc, DT_LEFT);
+		if (f->add >= 0) {
+			WCHAR ad[16], de[16];
+			SIZE s1, s2;
+			_snwprintf(ad, 16, L"+%d", f->add); ad[15] = 0;
+			_snwprintf(de, 16, L"-%d", f->del); de[15] = 0;
+			SelectObject(memdc, uifont);
+			GetTextExtentPoint32W(memdc, ad, (int)wcslen(ad), &s1);
+			GetTextExtentPoint32W(memdc, de, (int)wcslen(de), &s2);
+			sidetext(de, b.tx + b.tw - (int)s2.cx, y, (int)s2.cx, b.linh, uifont, cfg.c[1], DT_RIGHT);
+			sidetext(ad, b.tx + b.tw - (int)s2.cx - (int)s1.cx - MulDiv(6, dpi, 96), y, (int)s1.cx, b.linh, uifont, cfg.c[2], DT_RIGHT);
+			statw = (int)(s1.cx + s2.cx) + MulDiv(12, dpi, 96);
+		}
+		sidetext(tl->name, x + ind, y, b.tw - tl->depth * ind - ind - statw, b.linh, uifont, cfg.fg, DT_LEFT);
+	}
+}
+
+static void drawgraphlist(void)
+{
+	int x = grect.left, y = grect.top, w = grect.right - grect.left, h = grect.bottom - grect.top;
+	if (!memdc || !pix || w <= 0 || h <= 0) return;
+	fillbg(x, y, w, h);
+	SaveDC(memdc);
+	IntersectClipRect(memdc, x, y, x + w, y + h);
+	SetTextAlign(memdc, TA_LEFT | TA_TOP);
+	if (gn == 0 && gunc == 0) {
+		int m = MulDiv(12, dpi, 96);
+		RECT r = { x + m, y + m, x + w - m, y + h };
+		SelectObject(memdc, uifont);
+		SetTextColor(memdc, cref(mix(cfg.fg, cfg.bg, 75)));
+		DrawTextW(memdc, gmsg, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+		SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+		RestoreDC(memdc, -1);
+		return;
+	}
+	GLay L;
+	glay(&L);
+	int rh = growh(), vy = y + rh, nr = gnrows(), off = gunc > 0, ke = gselrow(), hb = ke >= 0 ? gbandh(&L) : 0;
+	int sbw = MulDiv(4, dpi, 96), cwid = gcolw(), g = MulDiv(8, dpi, 96);
+	float hw = (float)dpi / 96.f, rad = 4.f * (float)dpi / 96.f;
+	uint32_t muted = mix(cfg.fg, cfg.bg, 62), strip = mix(cfg.fg, cfg.bar, 8);
+	int first = 0, last = nr - 1;
+	/* rows that are on screen */
+	while (first < nr && vy + growtop(first, ke, hb) + rh - gscroll <= vy) first++;
+	while (last > first && vy + growtop(last, ke, hb) - gscroll >= y + h) last--;
+	#define ROWY(k) (vy + growtop((k), ke, hb) - gscroll)
+
+	/* the header: Graph | Description | Date | Author | Commit */
+	fillrect(x, y, w, rh, strip);
+	fillrect(x, y + rh - 1, w, 1, mix(cfg.c[8], cfg.bar, 50));
+	{
+		struct { const WCHAR *t; int x, w; } hd[5] = { { L"Graph", L.lanel, L.laner - L.lanel }, { L"Description", L.xdesc, L.descw },
+			{ L"Date", L.xdate, L.wdate }, { L"Author", L.xauth, L.wauth }, { L"Commit", L.xcom, L.wcom } };
+		for (int i = 0; i < 5; i++) {
+			if (hd[i].w <= 0) continue;
+			sidetext(hd[i].t, hd[i].x, y, hd[i].w, rh, uibold, mix(cfg.fg, strip, 80), DT_LEFT);
+			if (i > 0) fillrect(hd[i].x - MulDiv(5, dpi, 96), y + rh / 4, 1, rh / 2, mix(cfg.c[8], strip, 60));
+		}
+	}
+	IntersectClipRect(memdc, x, vy, x + w, y + h);
+
+	for (int k = first; k <= last; k++) { /* backgrounds, and the band */
+		uint32_t bg = grow_bg(k);
+		if (bg != cfg.bg) fillrect(x, ROWY(k), w, rh, bg);
+		if (k == ke && hb > 0) {
+			fillrect(x, ROWY(k) + rh, w, hb, mix(cfg.sel, cfg.bg, 45));
+			fillrect(x, ROWY(k) + rh + hb - 1, w, 1, mix(cfg.c[8], cfg.bg, 40));
+		}
+	}
+	GdiFlush(); /* the lines and dots are written into the pixels directly */
+	RECT lc = { x, vy, L.laner + g / 2, y + h };
+	int hrow = 0, hcol = 0; /* the row of HEAD's commit, and its column */
+	for (int i = 0; i < gn; i++) {
+		int hd = 0;
+		for (int r = 0; r < gcm[i].nref; r++) hd |= gcm[i].ref[r].kind == REF_HEAD;
+		if (hd) { hrow = i; hcol = grw[i].col; break; }
+	}
+	for (int k = first; k <= last; k++) {
+		int top = ROWY(k), mid = top + rh / 2, bot = top + rh;
+		if (k < off) { /* "Uncommitted Changes": a grey ring, joined to HEAD's commit by a dotted line */
+			float dx = (float)(L.lanel + hcol * cwid + cwid / 2), y1 = (float)(ROWY(hrow + off) + rh / 2);
+			uint32_t grey = 0x808080;
+			for (float yy = (float)mid + rad + 2.f * hw; yy < y1 - rad - hw; yy += 5.f * hw)
+				lane_line(dx, yy, dx, yy + 2.f * hw < y1 ? yy + 2.f * hw : y1, grey, hw, lc);
+			aa_disc(dx, (float)mid, rad + .5f, 0.f, grow_bg(k), lc);
+			aa_disc(dx, (float)mid, rad + .5f, rad - 1.5f * hw, grey, lc);
+			continue;
+		}
+		const GraphRow *r = &grw[k - off];
+		float dotx = (float)(L.lanel + r->col * cwid + cwid / 2);
+		for (int j = 0; j < r->nup; j++)
+			lane_line((float)(L.lanel + r->up[j].from * cwid + cwid / 2), (float)top, (float)(L.lanel + r->up[j].to * cwid + cwid / 2),
+			          (float)mid, lanecolor(r->up[j].color), hw, lc);
+		for (int j = 0; j < r->ndown; j++) {
+			float xb = (float)(L.lanel + r->down[j].to * cwid + cwid / 2);
+			lane_line((float)(L.lanel + r->down[j].from * cwid + cwid / 2), (float)mid, xb, (float)bot, lanecolor(r->down[j].color), hw, lc);
+			if (k == ke && hb > 0) lane_line(xb, (float)bot, xb, (float)(bot + hb), lanecolor(r->down[j].color), hw, lc); /* through the band */
+		}
+		int head = 0;
+		for (int j = 0; j < gcm[k - off].nref; j++) head |= gcm[k - off].ref[j].kind == REF_HEAD;
+		if (head) { /* the checked-out commit: a ring with the background inside */
+			aa_disc(dotx, (float)mid, rad + .5f, 0.f, grow_bg(k), lc);
+			aa_disc(dotx, (float)mid, rad + .5f, rad - 1.5f * hw, lanecolor(r->color), lc);
+		} else {
+			aa_disc(dotx, (float)mid, rad, 0.f, lanecolor(r->color), lc);
+		}
+	}
+
+	int lh = rh - MulDiv(8, dpi, 96), gap = MulDiv(4, dpi, 96);
+	for (int k = first; k <= last; k++) {
+		int top = ROWY(k), rx = L.xdesc, right = L.xdesc + L.descw - gap;
+		WCHAR ws[256];
+		if (k < off) {
+			_snwprintf(ws, 256, L"Uncommitted Changes (%d)", gunc);
+			ws[255] = 0;
+			sidetext(ws, rx, top, right - rx, rh, gfont, muted, DT_LEFT);
+			if (L.wcom) sidetext(L"*", L.xcom, top, L.wcom, rh, uifont, muted, DT_LEFT);
+			continue;
+		}
+		const GitCommit *c = &gcm[k - off];
+		int merge = c->nparent > 1;
+		/* labels first, using up to 60% of the Description column */
+		GRef refs[GRAPH_MAXREF];
+		int nrf = grefs(c, refs, GRAPH_MAXREF);
+		uint32_t lcol = lanecolor(grw[k - off].color);
+		for (int j = 0; j < nrf; j++) {
+			int room = L.descw * 60 / 100 - (rx - L.xdesc);
+			if (room < MulDiv(40, dpi, 96)) {
+				WCHAR more[16];
+				SIZE s;
+				_snwprintf(more, 16, L"+%d", nrf - j);
+				more[15] = 0;
+				SelectObject(memdc, uifont);
+				GetTextExtentPoint32W(memdc, more, (int)wcslen(more), &s);
+				sidetext(more, rx, top, (int)s.cx + gap, rh, uifont, muted, DT_LEFT);
+				rx += (int)s.cx + 2 * gap;
+				break;
+			}
+			rx += drawref(&refs[j], lcol, rx, top + (rh - lh) / 2, lh, room, 1) + gap;
+		}
+		u2w(c->subject, ws, 256);
+		if (right - rx > 4) sidetext(ws, rx, top, right - rx, rh, gfont, merge ? muted : cfg.fg, DT_LEFT);
+		if (L.wdate) { u2w(c->ago, ws, 256); sidetext(ws, L.xdate, top, L.wdate - gap, rh, uifont, mix(cfg.fg, cfg.bg, 80), DT_LEFT); }
+		if (L.wauth) { u2w(c->author, ws, 256); sidetext(ws, L.xauth, top, L.wauth - gap, rh, uifont, mix(cfg.fg, cfg.bg, 80), DT_LEFT); }
+		if (L.wcom) {
+			WCHAR hs[9];
+			for (int j = 0; j < 8; j++) hs[j] = (WCHAR)(unsigned char)c->hash[j];
+			hs[8] = 0;
+			sidetext(hs, L.xcom, top, L.wcom, rh, uifont, mix(cfg.fg, cfg.bg, 80), DT_LEFT);
+		}
+	}
+	if (ke >= 0 && hb > 0) drawband(&L, ROWY(ke) + rh);
+	int total = gcontent_h(&L), view = h - rh;
+	if (total > view) { /* a thin scroll bar */
+		int th = (int)((long long)view * view / total), ty;
+		if (th < MulDiv(16, dpi, 96)) th = MulDiv(16, dpi, 96);
+		ty = vy + (int)((long long)(view - th) * gscroll / (total - view));
+		fillrect(x + w - sbw - 1, ty, sbw, th, mix(cfg.c[8], cfg.bg, 55));
+	}
+	#undef ROWY
+	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+	RestoreDC(memdc, -1);
+}
+
+static void drawgraphhead(void)
+{
+	WCHAR p[300];
+	if (!memdc || !gdiff_open || ghead.bottom <= ghead.top) return;
+	u2w(gdiff_path, p, 300);
+	SetTextAlign(memdc, TA_LEFT | TA_TOP);
+	memohead(ghead.left, ghead.top, ghead.right - ghead.left, ghead.bottom - ghead.top, p, L"Esc");
+	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
+}
+
+static void drawgraphtab(void)
+{
+	drawgraphlist();
+	drawgraphhead();
+	if (gdiff_open) drawframe(diffp);
+}
+
+/* paint the table and the heading again (a click, the wheel, new commits) */
+static void graph_redraw(void)
+{
+	if (!memdc || !rvis || rtab != 2) return;
+	drawgraphlist();
+	drawgraphhead();
+	InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static int graph_active(void) { return rvis && rtab == 2 && (gn > 0 || gunc > 0); }
+
+/* the row at (px, py), or -1 (the header, the band and the empty space are not rows) */
+static int graph_hit(int px, int py)
+{
+	if (!graph_active() || px < grect.left || px >= grect.right || py < grect.top + growh() || py >= grect.bottom) return -1;
+	GLay L;
+	glay(&L);
+	int rh = growh(), rel = py - grect.top - rh + gscroll, ke = gselrow(), hb = ke >= 0 ? gbandh(&L) : 0, k;
+	if (ke >= 0 && rel >= (ke + 1) * rh && rel < (ke + 1) * rh + hb) return -1;
+	k = ke >= 0 && rel >= (ke + 1) * rh + hb ? (rel - hb) / rh : rel / rh;
+	return k >= 0 && k < gnrows() ? k : -1;
+}
+
+/* the file (index in gdet.f) at (px, py) inside the open band, or -1 */
+static int graph_filehit(int px, int py)
+{
+	int ke = gselrow();
+	if (!graph_active() || ke < 0 || !gdet.ok || px < grect.left || px >= grect.right || py < grect.top + growh()) return -1;
+	GLay L;
+	glay(&L);
+	GBand b;
+	band_rects(&L, grect.top + growh() + (ke + 1) * growh() - gscroll, &b);
+	if (px < b.tx || px >= b.tx + b.tw || py < b.ty) return -1;
+	int i = (py - b.ty) / b.linh;
+	return i >= 0 && i < gdet.nt && gdet.t[i].fi >= 0 ? gdet.t[i].fi : -1;
+}
+
 static void drawsides(void)
 {
 	int d = divw(), rx = mx + mw;
@@ -1247,13 +1973,14 @@ static void drawsides(void)
 	drawleft(mx - d);
 	if (mx > 0) fillrect(mx - d, 0, d, wh, line);
 	if (rx < ww) fillrect(rx, 0, d, wh, line);
-	drawframe(mainp);
+	drawframe(edp ? edp : mainp);
 	int x0 = rightx(), w = ww - x0;
 	if (w <= 0) return;
 	if (!rvis) { fillrect(x0, 0, w, wh, cfg.bar); return; }
 	drawtabs(x0, w);
 	if (rtab == 1) drawmemo(x0, tbh, w, wh - tbh);
-	else drawframe(rtab == 0 ? rtermp : graphp);
+	else if (rtab == 2) drawgraphtab();
+	else drawframe(rtermp);
 }
 
 static void settitle(void)
@@ -1284,7 +2011,7 @@ static void renderpane(Pane *p)
 static void render(void)
 {
 	if (!memdc || !mainp) return;
-	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	Pane *ps[NPANES] = { mainp, rtermp, diffp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++)
 		if (visible(ps[i])) renderpane(ps[i]);
 	DP = focusp;
@@ -1340,6 +2067,10 @@ static void columns(void)
 	int l = MulDiv(ww, lay_l, 1000), r = MulDiv(ww, lay_r, 1000);
 	if (l < minside) l = minside;
 	if (r < minside) r = minside;
+	/* the right column holds the commit graph: keep it readable on a small window (when it is wanted at all
+	 * and the main column still keeps its minimum) */
+	int minright = lay_r >= 100 ? MulDiv(300, dpi, 96) : 0;
+	if (r < minright && ww - l - minright >= minmain) r = minright;
 	if (ww - l - r < minmain) { /* window too narrow: shrink the sides evenly */
 		int over = minmain - (ww - l - r), sum = l + r;
 		if (sum > 0) { l -= MulDiv(over, l, sum); r -= MulDiv(over, r, sum); }
@@ -1351,7 +2082,9 @@ static void columns(void)
 	if (mw < 1) mw = 1;
 }
 
-static void graph_fill(int cols, int rows);
+static void diff_fill(int cols, int rows);
+static void dump_side(void);
+static void watch_stop(void);
 
 /* place a pane and size its grid to the area */
 static void fitpane(Pane *p, int x, int y, int w, int h)
@@ -1361,8 +2094,8 @@ static void fitpane(Pane *p, int x, int y, int w, int h)
 	if (cols < 2) cols = 2;
 	if (rows < 1) rows = 1;
 	if (cols != p->t->cols || rows != p->t->rows) {
-		if (p == graphp) {
-			graph_fill(cols, rows); /* git log lines are cut, not wrapped: lay them out again */
+		if (p == diffp) {
+			diff_fill(cols, rows); /* git log lines are cut, not wrapped: lay them out again */
 		} else {
 			term_resize(p->t, cols, rows);
 			if (p->pc) {
@@ -1386,17 +2119,26 @@ static void relayout(void)
 	tbh = MulDiv(30, dpi, 96);
 	rvis = rw >= 2 * pad + 8 * cw && wh >= tbh + 2 * pad + 2 * ch;
 	fitpane(mainp, mx, 0, mw, wh);
+	if (edp) fitpane(edp, mx, 0, mw, wh);
 	if (rvis) {
 		fitpane(rtermp, x0, tbh, rw, wh - tbh);
-		fitpane(graphp, x0, tbh, rw, wh - tbh);
+		/* the graph tab: the table fills it; while a file's diff is open the table takes 55%, then a heading, then the diff */
+		int avail = wh - tbh, gh = gdiff_open ? MulDiv(22, dpi, 96) : 0, gl = gdiff_open ? avail * 55 / 100 : avail, gd = avail - gl - gh;
+		if (gdiff_open && gd < 2 * pad + 2 * ch) { gd = 2 * pad + 2 * ch; gl = avail - gh - gd; if (gl < 0) gl = 0; }
+		if (!gdiff_open) gd = 2 * pad + 2 * ch; /* not shown: any size will do */
+		SetRect(&grect, x0, tbh, x0 + rw, tbh + gl);
+		SetRect(&ghead, x0, tbh + gl, x0 + rw, tbh + gl + gh);
+		graph_clamp();
+		fitpane(diffp, x0, tbh + gl + gh, rw, gd);
 		int hh = MulDiv(22, dpi, 96), mh = wh - tbh - 2 * hh, th = mh * 6 / 10;
 		fitpane(thinkp, x0, tbh + hh, rw, th);
 		fitpane(toolp, x0, tbh + 2 * hh + th, rw, mh - th);
-	} else if (focusp != mainp) {
+	} else if (focusp != mainp && focusp != edp) {
 		focusp = mainp;
 	}
 	drawsides();
 	render();
+	dump_side(); /* the geometry may have changed */
 }
 
 static void resize(int w, int h)
@@ -1426,13 +2168,10 @@ static void setopacity(int pct)
 	}
 }
 
-/* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test) */
-static void dumpscreen(Term *t)
+/* NTERM_DUMP=path: write the final screen as UTF-8 text on exit (used by the CI smoke test).
+ * NTERM_DUMP_OPEN=path: the same for the editor laid over the main column, when it closes */
+static void writescreen(FILE *f, Term *t)
 {
-	WCHAR path[MAX_PATH];
-	if (!GetEnvironmentVariableW(L"NTERM_DUMP", path, MAX_PATH)) return;
-	FILE *f = _wfopen(path, L"wb");
-	if (!f) return;
 	for (int y = 0; y < t->rows; y++) {
 		int n;
 		const Cell *l = term_line(t, y, &n);
@@ -1444,6 +2183,15 @@ static void dumpscreen(Term *t)
 		}
 		fputc('\n', f);
 	}
+}
+
+static void dumpscreen(Term *t, const WCHAR *var)
+{
+	WCHAR path[MAX_PATH];
+	if (!GetEnvironmentVariableW(var, path, MAX_PATH)) return;
+	FILE *f = _wfopen(path, L"wb");
+	if (!f) return;
+	writescreen(f, t);
 	fclose(f);
 }
 
@@ -1493,27 +2241,29 @@ static void say(Pane *p, const char *msg)
 }
 
 static void graph_refresh(void);
+static void graph_reset(void);
 static void memo_pick(void);
 
 static int openpanes(void)
 {
 	mainp = newpane();
 	rtermp = newpane();
-	graphp = newpane();
+	diffp = newpane();
 	thinkp = newpane();
 	toolp = newpane();
-	if (!mainp || !rtermp || !graphp || !thinkp || !toolp) return 0;
+	if (!mainp || !rtermp || !diffp || !thinkp || !toolp) return 0;
 	focusp = DP = mainp;
 	RECT cr;
 	GetClientRect(hwnd, &cr);
 	ww = cr.right; wh = cr.bottom;
 	relayout(); /* before spawn: the grids take the window's size */
-	if (!spawn(mainp, startcmd)) return 0;
-	if (!spawn(rtermp, cfg.sideshell)) {
+	if (!spawn(mainp, startcmd, NULL)) return 0;
+	if (!spawn(rtermp, cfg.sideshell, NULL)) {
 		rtermp->dead = 1;
 		say(rtermp, "\033[90m[side_shell を起動できませんでした。nterm.ini を確かめてください]\033[0m\r\n");
 	}
 	settitle();
+	graph_reset(); /* the message of an empty graph, and the hint in the diff */
 	graph_refresh();
 	memo_pick();
 	return 1;
@@ -1521,8 +2271,10 @@ static int openpanes(void)
 
 static void closeall(void)
 {
+	watch_stop();
+	freepane(edp); edp = NULL;
 	freepane(rtermp); rtermp = NULL;
-	freepane(graphp); graphp = NULL;
+	freepane(diffp); diffp = NULL;
 	freepane(thinkp); thinkp = NULL;
 	freepane(toolp); toolp = NULL;
 	freepane(mainp); mainp = NULL;
@@ -1532,7 +2284,7 @@ static void closeall(void)
 
 static void setfocus(Pane *p)
 {
-	if (!p || p == focusp || (p != mainp && !visible(p))) return;
+	if (!p || p == focusp || (p != mainp && !visible(p))) return; /* mainp may take the keyboard while covered */
 	term_focus(focusp->t, 0);
 	focusp = p;
 	term_focus(p->t, 1);
@@ -1547,22 +2299,39 @@ static void settab(int i)
 	if (focusp == rtermp && i != 0) setfocus(mainp);
 	drawsides();
 	render();
+	dump_side();
 }
 
-/* ---------- the commit graph: git log, fed into a terminal without a process ---------- */
+/* ---------- the commit graph: git on threads, the details band, the diff, and a watcher on the .git folders ---------- */
 
-static char *graphtext;
-static size_t graphlen;
+/* what a git thread hands to the window (freed there): up to three outputs */
+typedef struct { int gen, ok; size_t len, len2, len3; char *buf, *buf2, *buf3; } GitRes;
+
 static int graph_busy;
+static int graph_gen = 1;   /* bumped when the folder changes, so a late answer for the old folder is dropped */
+static int detail_gen;
 static unsigned long long graph_sig = 1; /* never a real signature, so the first check runs git */
+static char *difftext;                   /* the last diff output, or NULL */
+static size_t difflen;
+static const char *diffmsg = "";         /* what to say when there is no output (UTF-8) */
+static int diff_gen;
 
-static DWORD WINAPI graph_thread(LPVOID arg)
+static void gitres_free(GitRes *r)
 {
-	WCHAR *dir = arg;
+	if (!r) return;
+	free(r->buf); free(r->buf2); free(r->buf3);
+	free(r);
+}
+
+/* run `cmd` (it may be changed) in dir with stdout and stderr in a pipe; keeps at most `limit` bytes. Returns the
+ * output NUL terminated (never NULL unless out of memory), *ok = 0 when the program could not be started */
+static char *run_git(const WCHAR *dir, WCHAR *cmd, size_t limit, size_t *outlen, int *ok)
+{
 	SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
 	HANDLE r, w;
 	char *buf = NULL;
 	size_t len = 0, cap = 0;
+	*ok = 0;
 	if (CreatePipe(&r, &w, &sa, 0)) {
 		SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
 		STARTUPINFOW si;
@@ -1571,14 +2340,15 @@ static DWORD WINAPI graph_thread(LPVOID arg)
 		si.cb = sizeof si;
 		si.dwFlags = STARTF_USESTDHANDLES;
 		si.hStdOutput = si.hStdError = w;
-		WCHAR cmd[] = L"git --no-pager log --graph --oneline --decorate --color=always -n 400";
-		BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, dir[0] ? dir : NULL, &si, &pi);
+		si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+		BOOL started = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, dir && dir[0] ? dir : NULL, &si, &pi);
 		CloseHandle(w);
-		if (ok) {
+		if (started) {
 			char b[8192];
 			DWORD n;
+			*ok = 1;
 			while (ReadFile(r, b, sizeof b, &n, NULL) && n) {
-				if (len + n > 4u << 20) continue; /* keep reading so git can finish, but stop storing */
+				if (len + n > limit) continue; /* keep reading so git can finish, but stop storing */
 				if (len + n + 1 > cap) {
 					char *nb = realloc(buf, cap = (len + n + 1) * 2);
 					if (!nb) break;
@@ -1590,14 +2360,80 @@ static DWORD WINAPI graph_thread(LPVOID arg)
 			WaitForSingleObject(pi.hProcess, 5000);
 			CloseHandle(pi.hProcess);
 			CloseHandle(pi.hThread);
-		} else {
-			static const char miss[] = "git が見つかりません（PATH を確かめてください）";
-			if ((buf = malloc(sizeof miss)) != NULL) { memcpy(buf, miss, sizeof miss); len = sizeof miss - 1; }
 		}
 		CloseHandle(r);
 	}
-	free(dir);
-	if (!PostMessageW(hwnd, WM_GRAPH, (WPARAM)len, (LPARAM)buf)) free(buf);
+	if (!buf) buf = malloc(1);
+	if (buf) buf[len] = 0; else len = 0;
+	*outlen = len;
+	return buf;
+}
+
+static void post_git(UINT msg, int gen, int ok, char *b1, size_t l1, char *b2, size_t l2, char *b3, size_t l3)
+{
+	GitRes *res = calloc(1, sizeof *res);
+	if (res) { res->gen = gen; res->ok = ok; res->buf = b1; res->len = l1; res->buf2 = b2; res->len2 = l2; res->buf3 = b3; res->len3 = l3; }
+	if (!res || !PostMessageW(hwnd, msg, 0, (LPARAM)res)) {
+		if (res) gitres_free(res);
+		else { free(b1); free(b2); free(b3); }
+	}
+}
+
+typedef struct { WCHAR dir[MAX_PATH]; int gen, mode; char hash[72], path[300]; } GitJob;
+
+/* the commits (Date is the 6th field: Git Graph shows "30 Nov 2026 14:50"), and the work tree's changes */
+static DWORD WINAPI graph_thread(LPVOID arg)
+{
+	GitJob *j = arg;
+	WCHAR c1[] = L"git --no-pager log --exclude=refs/stash --all --date-order \"--date=format-local:%d %b %Y %H:%M\" "
+	             L"--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ad -n 1000";
+	WCHAR c2[] = L"git --no-optional-locks --no-pager -c core.quotepath=off status --porcelain -z";
+	size_t l1, l2 = 0;
+	int ok, ok2;
+	char *b1 = run_git(j->dir, c1, 8u << 20, &l1, &ok);
+	char *b2 = ok ? run_git(j->dir, c2, 4u << 20, &l2, &ok2) : NULL;
+	post_git(WM_GRAPH, j->gen, ok, b1, l1, b2, l2, NULL, 0);
+	free(j);
+	return 0;
+}
+
+/* the details of one commit: the message and who, the line counts, the letters (A M D R) */
+static DWORD WINAPI detail_thread(LPVOID arg)
+{
+	GitJob *j = arg;
+	WCHAR h[72], c1[400], c2[300], c3[300];
+	size_t l1, l2 = 0, l3 = 0;
+	int ok, ok2;
+	for (int i = 0; i < 72; i++) h[i] = (WCHAR)(unsigned char)j->hash[i];
+	_snwprintf(c1, 400, L"git --no-pager show -s \"--date=format:%%d %%b %%Y %%H:%%M:%%S %%z\" "
+	                    L"--format=%%H%%x1f%%P%%x1f%%an%%x1f%%ae%%x1f%%cn%%x1f%%ce%%x1f%%ad%%x1f%%B %ls", h);
+	_snwprintf(c2, 300, L"git --no-pager -c core.quotepath=off show -m --first-parent --format= --numstat -z -M %ls", h);
+	_snwprintf(c3, 300, L"git --no-pager -c core.quotepath=off show -m --first-parent --format= --name-status -z -M %ls", h);
+	c1[399] = c2[299] = c3[299] = 0;
+	char *b1 = run_git(j->dir, c1, 1u << 20, &l1, &ok);
+	char *b2 = ok ? run_git(j->dir, c2, 4u << 20, &l2, &ok2) : NULL;
+	char *b3 = ok ? run_git(j->dir, c3, 4u << 20, &l3, &ok2) : NULL;
+	post_git(WM_DETAIL, j->gen, ok, b1, l1, b2, l2, b3, l3);
+	free(j);
+	return 0;
+}
+
+/* a file's diff: mode 0 a commit's, 1 the work tree against HEAD, 2 a file git does not know yet */
+static DWORD WINAPI diff_thread(LPVOID arg)
+{
+	GitJob *j = arg;
+	WCHAR cmd[800], h[72], p[300];
+	size_t len;
+	int ok;
+	for (int i = 0; i < 72; i++) h[i] = (WCHAR)(unsigned char)j->hash[i];
+	u2w(j->path, p, 300);
+	if (j->mode == 0) _snwprintf(cmd, 800, L"git --no-pager -c core.quotepath=off show -m --first-parent --format= --color=always %ls -- \"%ls\"", h, p);
+	else if (j->mode == 1) _snwprintf(cmd, 800, L"git --no-pager -c core.quotepath=off diff HEAD --color=always -- \"%ls\"", p);
+	else _snwprintf(cmd, 800, L"git --no-pager -c core.quotepath=off diff --no-index --color=always -- NUL \"%ls\"", p);
+	cmd[799] = 0;
+	char *buf = run_git(j->dir, cmd, 2u << 20, &len, &ok);
+	post_git(WM_DIFF, j->gen, ok, buf, len, NULL, 0, NULL, 0);
+	free(j);
 	return 0;
 }
 
@@ -1635,68 +2471,726 @@ static void cutline(Term *t, const char *s, size_t n, int cols)
 	if (i < n) term_write(t, "\033[0m", 4); /* the cut may have dropped a color reset */
 }
 
-/* rebuild the graph terminal from the last git output, newest commits at the top */
-static void graph_fill(int cols, int rows)
+/* rebuild the diff terminal from the last diff output (or its message), from the top */
+static void diff_fill(int cols, int rows)
 {
-	Term *t = term_new(cols, rows, 4000, ttywrite, graphp);
+	Term *t = term_new(cols, rows, 20000, ttywrite, diffp);
 	if (!t) return;
 	term_set_colors(t, cfg.c, cfg.fg, cfg.bg, cfg.cursor);
 	term_set_selection_color(t, cfg.sel);
-	term_write(t, "\033[?7l\033[?25l", 11); /* cut long lines; no cursor */
-	if (graphtext && graphlen) {
-		const char *s = graphtext, *e = s + graphlen;
+	term_write(t, "\033[?25l", 6); /* no cursor; long lines wrap (the column is narrow) */
+	if (difftext && difflen) {
+		const char *s = difftext, *e = s + difflen;
 		while (s < e) {
 			const char *nl = memchr(s, '\n', (size_t)(e - s));
 			size_t k = nl ? (size_t)(nl - s) : (size_t)(e - s);
 			if (k && s[k - 1] == '\r') k--;
-			cutline(t, s, k, cols);
+			term_write(t, s, k);
 			if (!nl || nl + 1 >= e) break;
 			term_write(t, "\r\n", 2);
 			s = nl + 1;
 		}
 	} else {
-		const char *m = graph_busy ? "\033[90m読み込み中…\033[0m" : "\033[90m(git log の出力がありません)\033[0m";
+		char m[300];
+		snprintf(m, sizeof m, "\033[37m%s\033[0m", diffmsg);
 		term_write(t, m, strlen(m));
 	}
 	term_scroll_view(t, t->sb_len);
-	if (selp == graphp) { selp = NULL; selecting = 0; }
-	term_free(graphp->t);
-	graphp->t = t;
+	if (selp == diffp) { selp = NULL; selecting = 0; }
+	term_free(diffp->t);
+	diffp->t = t;
 	term_dirty_all(t);
-	graphp->lastcy = -1;
+	diffp->lastcy = -1;
 }
 
-static unsigned long long ftime_of(const WCHAR *dir, const WCHAR *name)
+/* ---- the details band: parse what the threads brought ---- */
+
+static void gdet_clear(void)
+{
+	free(gdet.info); free(gdet.f); free(gdet.t);
+	memset(&gdet, 0, sizeof gdet);
+}
+
+static int cmp_gfile(const void *a, const void *b) { return strcmp(((const GFile *)a)->path, ((const GFile *)b)->path); }
+
+static void tree_add(int depth, int fi, const char *name)
+{
+	if (gdet.nt == gdet.tcap) {
+		int nc = gdet.tcap ? gdet.tcap * 2 : 64;
+		GTree *nt = realloc(gdet.t, (size_t)nc * sizeof *nt);
+		if (!nt) return;
+		gdet.t = nt;
+		gdet.tcap = nc;
+	}
+	gdet.t[gdet.nt].depth = depth;
+	gdet.t[gdet.nt].fi = fi;
+	u2w(name, gdet.t[gdet.nt].name, 160);
+	gdet.nt++;
+}
+
+/* sort the files by path and lay them out as a tree: a folder line whenever the folder changes */
+static void build_tree(void)
+{
+	char prev[300] = "";
+	free(gdet.t);
+	gdet.t = NULL;
+	gdet.nt = gdet.tcap = 0;
+	if (gdet.nf > 1) qsort(gdet.f, (size_t)gdet.nf, sizeof *gdet.f, cmp_gfile);
+	for (int i = 0; i < gdet.nf; i++) {
+		const char *p = gdet.f[i].path, *q = prev;
+		int depth = 0, same = 1;
+		for (;;) {
+			const char *sl = strchr(p, '/'), *qs = strchr(q, '/');
+			if (!sl) { tree_add(depth, i, p); break; }
+			size_t k = (size_t)(sl - p);
+			if (!(same && qs && (size_t)(qs - q) == k && !strncmp(p, q, k))) {
+				char nm[160];
+				same = 0;
+				if (k >= sizeof nm) k = sizeof nm - 1;
+				memcpy(nm, p, k);
+				nm[k] = 0;
+				tree_add(depth, -1, nm);
+			}
+			p = sl + 1;
+			q = qs ? qs + 1 : "";
+			depth++;
+		}
+		snprintf(prev, sizeof prev, "%s", gdet.f[i].path);
+	}
+}
+
+static char letter_of(char s) { return s == 'A' || s == 'D' || s == 'R' ? s : s == 'C' ? 'A' : 'M'; }
+
+/* name-status -z then numstat -z -> gdet.f */
+static void parse_files(const char *st, size_t sl, const char *ns, size_t nl)
+{
+	int cap = 64;
+	GFile *f = malloc((size_t)cap * sizeof *f);
+	int n = 0;
+	if (!f) return;
+	for (size_t i = 0; i < sl && n < 3000;) {
+		while (i < sl && (st[i] == 0 || st[i] == '\n')) i++;
+		if (i >= sl) break;
+		const char *tok = st + i, *path;
+		i += strlen(tok) + 1;
+		path = i < sl ? st + i : "";
+		i += strlen(path) + 1;
+		if (tok[0] == 'R' || tok[0] == 'C') { /* old name, then the new one */
+			path = i < sl ? st + i : "";
+			i += strlen(path) + 1;
+		}
+		if (n == cap) {
+			GFile *nf = realloc(f, (size_t)(cap *= 2) * sizeof *f);
+			if (!nf) break;
+			f = nf;
+		}
+		memset(&f[n], 0, sizeof f[n]);
+		f[n].st = letter_of(tok[0]);
+		snprintf(f[n].path, sizeof f[n].path, "%s", path);
+		n++;
+	}
+	for (size_t i = 0; i < nl;) {
+		while (i < nl && (ns[i] == 0 || ns[i] == '\n')) i++;
+		if (i >= nl) break;
+		const char *tok = ns + i, *path, *t1, *t2;
+		int a = 0, d = 0;
+		i += strlen(tok) + 1;
+		t1 = strchr(tok, '\t');
+		t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+		if (tok[0] != '-') { a = atoi(tok); d = t1 ? atoi(t1 + 1) : 0; }
+		path = t2 ? t2 + 1 : "";
+		if (!*path) { /* a rename: old and new follow */
+			path = i < nl ? ns + i : "";
+			i += strlen(path) + 1;
+			path = i < nl ? ns + i : "";
+			i += strlen(path) + 1;
+		}
+		for (int k = 0; k < n; k++)
+			if (!strcmp(f[k].path, path)) { f[k].add = a; f[k].del = d; break; }
+	}
+	gdet.f = f;
+	gdet.nf = n;
+}
+
+static WCHAR *u8dup(const char *s)
+{
+	int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+	WCHAR *w = malloc((size_t)(n > 0 ? n : 1) * sizeof(WCHAR));
+	if (w && (n <= 0 || !MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n))) w[0] = 0;
+	return w;
+}
+
+/* "Commit: ...\r\nParents: ...\r\nAuthor: name <mail>\r\nCommitter: ...\r\nDate: ...\r\n\r\nthe message" */
+static void build_info(const char *h)
+{
+	char *f[8] = { 0 }, *copy = _strdup(h), *p = copy;
+	if (!copy) return;
+	for (int i = 0; i < 8 && p; i++) { /* seven fields, then the message */
+		f[i] = p;
+		if (i == 7) break;
+		p = strchr(p, '\x1f');
+		if (p) *p++ = 0;
+	}
+	if (f[7]) { /* the message without trailing blank lines; \n -> \r\n */
+		size_t k = strlen(f[7]);
+		while (k && (f[7][k - 1] == '\n' || f[7][k - 1] == '\r' || f[7][k - 1] == ' ')) f[7][--k] = 0;
+	}
+	size_t cap = strlen(h) * 2 + 512;
+	char *t = malloc(cap);
+	if (t) {
+		char *o = t;
+		o += snprintf(t, cap, "Commit: %s\r\nParents: %s\r\nAuthor: %s <%s>\r\nCommitter: %s <%s>\r\nDate: %s\r\n\r\n",
+		              f[0] ? f[0] : "", f[1] ? f[1] : "", f[2] ? f[2] : "", f[3] ? f[3] : "", f[4] ? f[4] : "", f[5] ? f[5] : "",
+		              f[6] ? f[6] : "");
+		for (const char *q = f[7] ? f[7] : ""; *q && (size_t)(o - t) + 3 < cap; q++) {
+			if (*q == '\n' && q > (f[7] ? f[7] : "") && q[-1] != '\r') *o++ = '\r';
+			if (*q != '\r' || q[1] == '\n') *o++ = *q;
+		}
+		*o = 0;
+		free(gdet.info);
+		gdet.info = u8dup(t);
+		free(t);
+	}
+	free(copy);
+}
+
+static void detail_done(GitRes *res)
+{
+	if (res->gen != detail_gen) { gitres_free(res); return; }
+	free(gdet.info); free(gdet.f);
+	gdet.info = NULL; gdet.f = NULL; gdet.nf = 0;
+	if (res->ok) {
+		build_info(res->buf ? res->buf : "");
+		parse_files(res->buf3 ? res->buf3 : "", res->buf3 ? res->len3 : 0, res->buf2 ? res->buf2 : "", res->buf2 ? res->len2 : 0);
+	} else {
+		gdet.info = u8dup("git が見つかりません");
+	}
+	build_tree();
+	gdet.ok = 1;
+	gitres_free(res);
+	graph_clamp();
+	graph_redraw();
+	dump_side();
+}
+
+/* the files of the work tree for the "Uncommitted Changes" band: the same list git status gave */
+static void detail_uncommitted(void)
+{
+	gdet_clear();
+	snprintf(gdet.hash, sizeof gdet.hash, "*");
+	WCHAR t[80];
+	_snwprintf(t, 80, L"Uncommitted Changes (%d)", gunc);
+	t[79] = 0;
+	gdet.info = _wcsdup(t);
+	if (gunc > 0 && gunf) {
+		gdet.f = malloc((size_t)gunc * sizeof *gdet.f);
+		if (gdet.f) { memcpy(gdet.f, gunf, (size_t)gunc * sizeof *gdet.f); gdet.nf = gunc; }
+	}
+	build_tree();
+	gdet.ok = 1;
+}
+
+/* `git status --porcelain -z` -> gunf, gunc */
+static void parse_status(const char *s, size_t n)
+{
+	int cap = 64, k = 0;
+	GFile *f = malloc((size_t)cap * sizeof *f);
+	if (!f) return;
+	for (size_t i = 0; i < n && k < 2000;) {
+		const char *tok = s + i;
+		size_t tl = strlen(tok);
+		i += tl + 1;
+		if (tl < 4) continue;
+		char x = tok[0], y = tok[1];
+		if (x == 'R' || x == 'C') i += strlen(s + i) + 1; /* the old name follows */
+		if (k == cap) {
+			GFile *nf = realloc(f, (size_t)(cap *= 2) * sizeof *f);
+			if (!nf) break;
+			f = nf;
+		}
+		memset(&f[k], 0, sizeof f[k]);
+		f[k].untracked = x == '?';
+		f[k].st = x == '?' ? 'A' : letter_of(y != ' ' ? y : x);
+		f[k].add = f[k].del = -1; /* no counts */
+		snprintf(f[k].path, sizeof f[k].path, "%s", tok + 3);
+		k++;
+	}
+	free(gunf);
+	gunf = f;
+	gunc = k;
+}
+
+/* NTERM_DUMP_SIDE=path: write what the graph tab shows as UTF-8 text each time it changes (for tests):
+ * the geometry in client pixels, one line per commit, the open band, and the diff terminal's screen */
+static void dump_side(void)
+{
+	WCHAR path[MAX_PATH], tmp[MAX_PATH + 8];
+	if (!GetEnvironmentVariableW(L"NTERM_DUMP_SIDE", path, MAX_PATH) || !diffp) return;
+	_snwprintf(tmp, MAX_PATH + 8, L"%ls.tmp", path);
+	tmp[MAX_PATH + 7] = 0;
+	FILE *f = _wfopen(tmp, L"wb");
+	if (!f) return;
+	char u8[MAX_PATH * 3];
+	GLay L;
+	glay(&L);
+	int rh = growh(), ke = gselrow(), hb = ke >= 0 ? gbandh(&L) : 0;
+	WideCharToMultiByte(CP_UTF8, 0, side.dir, -1, u8, sizeof u8, NULL, NULL);
+	fprintf(f, "# nterm side dump\ndir %s\nclient %d %d\ntab %d visible %d\n", u8, ww, wh, rtab, rvis);
+	fprintf(f, "tab-graph %d %d\n", rightx() + (ww - rightx()) * 5 / 6, tbh / 2);
+	fprintf(f, "graph-rect %d %d %d %d rowh %d scroll %d\n", (int)grect.left, (int)grect.top, (int)(grect.right - grect.left),
+	        (int)(grect.bottom - grect.top), rh, gscroll);
+	fprintf(f, "columns date=%d author=%d commit=%d lanes-right=%d\n", L.wdate > 0, L.wauth > 0, L.wcom > 0, L.laner);
+	fprintf(f, "rows-top %d (row 0 starts here; the band, when open, pushes later rows down by %d)\n", (int)grect.top + rh - gscroll, hb);
+	fprintf(f, "selected %s\ndiff-open %d %s\n", gsel, gdiff_open, gdiff_path);
+	fprintf(f, "# graph rows %d lanes %d\n", gn, gcols);
+	if (gn == 0 && gunc == 0) {
+		WideCharToMultiByte(CP_UTF8, 0, gmsg, -1, u8, sizeof u8, NULL, NULL);
+		fprintf(f, "message %s\n", u8);
+	}
+	if (gunc > 0) fprintf(f, "Uncommitted Changes (%d)\n", gunc);
+	for (int i = 0; i < gn; i++) {
+		static const char *const kn[] = { "?", "HEAD", "local", "remote", "tag" };
+		fprintf(f, "%s col=%d color=%d lanes=%d up=%d down=%d date=[%s] author=[%s] merge=%d refs=[", gcm[i].hash, grw[i].col,
+		        grw[i].color, grw[i].ncols, grw[i].nup, grw[i].ndown, gcm[i].ago, gcm[i].author, gcm[i].nparent > 1);
+		for (int k = 0; k < gcm[i].nref; k++) {
+			int kind = gcm[i].ref[k].kind;
+			fprintf(f, "%s%s:%s", k ? ", " : "", kn[kind >= 1 && kind <= 4 ? kind : 0], gcm[i].ref[k].name);
+		}
+		fprintf(f, "] %s\n", gcm[i].subject);
+	}
+	if (ke >= 0) {
+		GBand b;
+		band_rects(&L, grect.top + rh + (ke + 1) * rh - gscroll, &b);
+		fprintf(f, "# band for row %d: y %d height %d ok %d\n", ke, b.y, b.h, gdet.ok);
+		if (gdet.info) {
+			WideCharToMultiByte(CP_UTF8, 0, gdet.info, -1, u8, sizeof u8, NULL, NULL);
+			fprintf(f, "%s\n", u8);
+		}
+		fprintf(f, "# files %d\n", gdet.nf);
+		for (int i = 0; i < gdet.nt; i++) {
+			WideCharToMultiByte(CP_UTF8, 0, gdet.t[i].name, -1, u8, sizeof u8, NULL, NULL);
+			if (gdet.t[i].fi < 0) {
+				fprintf(f, "tree %*s%s/\n", gdet.t[i].depth * 2, "", u8);
+			} else {
+				const GFile *g = &gdet.f[gdet.t[i].fi];
+				fprintf(f, "tree %*s%c %s +%d -%d at %d %d (%s)\n", gdet.t[i].depth * 2, "", g->st, u8, g->add, g->del,
+				        b.tx + b.tw / 2, b.ty + i * b.linh + b.linh / 2, g->path);
+			}
+		}
+	}
+	/* the agents of the followed AI session: state is 動いている / 済み / 失敗 */
+	{
+		long long now = (long long)time(NULL);
+		WideCharToMultiByte(CP_UTF8, 0, memo.path, -1, u8, sizeof u8, NULL, NULL);
+		fprintf(f, "memo-log %s %s\n", memo.who == 1 ? "claude" : memo.who == 2 ? "codex" : "none", u8);
+		fprintf(f, "# agents %s %d\n", ag.who == 1 ? "claude" : ag.who == 2 ? "codex" : "none", ag.n);
+		for (int i = 0; i < ag.n; i++) {
+			const Agent *a = &ag.a[i];
+			WCHAR el[24];
+			char el8[48];
+			fmtelapsed((a->end ? a->end : now) - a->start, el, 24);
+			WideCharToMultiByte(CP_UTF8, 0, el, -1, el8, sizeof el8, NULL, NULL);
+			fprintf(f, "agent %s %s %s %s id=%s\n", a->state == 0 ? "動いている" : a->state == 1 ? "済み" : "失敗", a->kind, el8,
+			        a->desc, a->id);
+		}
+	}
+	fprintf(f, "# diff\n");
+	writescreen(f, diffp->t);
+	fprintf(f, "# diff text (the whole output without colors, at most 400 lines)\n");
+	if (difftext) {
+		int lines = 0;
+		for (size_t i = 0; i < difflen && lines < 400; i++) {
+			unsigned char c = (unsigned char)difftext[i];
+			if (c == 0x1b) { /* skip ESC [ ... final byte */
+				if (i + 1 < difflen && difftext[i + 1] == '[') {
+					i += 2;
+					while (i < difflen && !((unsigned char)difftext[i] >= 0x40 && (unsigned char)difftext[i] <= 0x7e)) i++;
+				}
+				continue;
+			}
+			if (c == '\r') continue;
+			if (c == '\n') lines++;
+			fputc(c, f);
+		}
+		fputc('\n', f);
+	}
+	fclose(f);
+	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+
+/* a new list (or a reason there is none) from the `git log` and `git status` output */
+static void graph_done(GitRes *res)
+{
+	graph_busy = 0;
+	if (res->gen != graph_gen) { /* the folder changed while git ran: drop it and look again */
+		gitres_free(res);
+		graph_refresh();
+		return;
+	}
+	int cap = 1, n = 0, cols = 0;
+	GitCommit *cm = NULL;
+	GraphRow *rw = NULL;
+	for (const char *p = res->buf; p && *p; p++) if (*p == '\n' && cap < 1000) cap++;
+	if (res->buf && res->len) {
+		cm = malloc((size_t)cap * sizeof *cm);
+		rw = malloc((size_t)cap * sizeof *rw);
+	}
+	if (cm && rw) {
+		const char *s = res->buf, *e = s + res->len;
+		while (s < e && n < cap) {
+			const char *nl = memchr(s, '\n', (size_t)(e - s));
+			size_t k = nl ? (size_t)(nl - s) : (size_t)(e - s);
+			char line[2048];
+			if (k >= sizeof line) k = sizeof line - 1;
+			memcpy(line, s, k);
+			line[k] = 0;
+			if (side_git_commit(line, &cm[n])) n++;
+			if (!nl) break;
+			s = nl + 1;
+		}
+	}
+	if (n > 0) {
+		cols = side_graph_layout(cm, n, rw);
+	} else {
+		/* nothing to draw: say why (git's own message when it printed one) */
+		char first[300] = "";
+		if (res->buf) {
+			const char *s = res->buf;
+			while (*s == '\n' || *s == '\r') s++;
+			size_t k = strcspn(s, "\r\n");
+			if (k >= sizeof first) k = sizeof first - 1;
+			memcpy(first, s, k);
+			first[k] = 0;
+		}
+		if (!res->ok) wcscpy(gmsg, L"git が見つかりません（PATH を確かめてください）");
+		else if (first[0]) u2w(first, gmsg, 400);
+		else wcscpy(gmsg, L"コミットがまだありません");
+		free(cm); free(rw);
+		cm = NULL; rw = NULL;
+	}
+	free(gcm); free(grw);
+	gcm = cm;
+	grw = rw;
+	gn = n;
+	gcols = cols;
+	if (res->buf2) {
+		parse_status(res->buf2, res->len2);
+	} else {
+		free(gunf);
+		gunf = NULL;
+		gunc = 0;
+	}
+	if (gsel[0] == '*') { /* the open uncommitted band follows the list */
+		if (gunc > 0) detail_uncommitted(); else { gsel[0] = 0; gdet_clear(); }
+	}
+	gitres_free(res);
+	graph_clamp();
+	graph_redraw();
+	dump_side();
+	graph_refresh(); /* something may have changed while git ran */
+}
+
+static void diff_done(GitRes *res)
+{
+	if (res->gen != diff_gen) { gitres_free(res); return; }
+	free(difftext);
+	difftext = res->buf && res->len ? res->buf : NULL;
+	difflen = difftext ? res->len : 0;
+	if (difftext) res->buf = NULL;
+	else diffmsg = res->ok ? "(差分がありません)" : "git が見つかりません";
+	gitres_free(res);
+	if (diffp) { diff_fill(diffp->t->cols, diffp->t->rows); schedule(); }
+	dump_side();
+}
+
+/* show a file's diff in the lower part of the tab */
+static void diff_start(int mode, const char *hash, const char *path)
+{
+	GitJob *j = calloc(1, sizeof *j);
+	if (!j) return;
+	wcscpy(j->dir, side.dir);
+	snprintf(j->hash, sizeof j->hash, "%s", hash);
+	snprintf(j->path, sizeof j->path, "%s", path);
+	j->mode = mode;
+	j->gen = ++diff_gen;
+	free(difftext);
+	difftext = NULL;
+	difflen = 0;
+	diffmsg = "読み込み中…";
+	diff_fill(diffp->t->cols, diffp->t->rows);
+	schedule();
+	HANDLE th = CreateThread(NULL, 0, diff_thread, j, 0, NULL);
+	if (th) {
+		CloseHandle(th);
+	} else {
+		free(j);
+		diffmsg = "git を動かせませんでした";
+		diff_fill(diffp->t->cols, diffp->t->rows);
+	}
+}
+
+static void graph_close_diff(void)
+{
+	if (!gdiff_open) return;
+	gdiff_open = 0;
+	diff_gen++;
+	relayout();
+}
+
+/* open (hash) or close ("") the details band of a row */
+static void graph_select(const char *hash)
+{
+	graph_close_diff();
+	snprintf(gsel, sizeof gsel, "%s", hash);
+	gdet_clear();
+	detail_gen++;
+	if (hash[0] == '*') {
+		detail_uncommitted();
+	} else if (hash[0]) {
+		GitJob *j = calloc(1, sizeof *j);
+		snprintf(gdet.hash, sizeof gdet.hash, "%s", hash);
+		if (j) {
+			wcscpy(j->dir, side.dir);
+			snprintf(j->hash, sizeof j->hash, "%s", hash);
+			j->gen = detail_gen;
+			HANDLE th = CreateThread(NULL, 0, detail_thread, j, 0, NULL);
+			if (th) CloseHandle(th); else free(j);
+		}
+	}
+	/* keep the row and its band in view */
+	GLay L;
+	glay(&L);
+	int ke = gselrow(), rh = growh();
+	if (ke >= 0) {
+		int top = ke * rh, bottom = top + rh + gbandh(&L), view = L.h - rh;
+		if (bottom - gscroll > view) gscroll = bottom - view < top ? bottom - view : top;
+		if (top < gscroll) gscroll = top;
+	}
+	graph_clamp();
+	graph_redraw();
+	dump_side();
+}
+
+static void diff_open(const GFile *f)
+{
+	snprintf(gdiff_path, sizeof gdiff_path, "%s", f->path);
+	gdiff_open = 1;
+	relayout(); /* the table shrinks, the diff takes the lower part */
+	diff_start(gsel[0] == '*' ? (f->untracked ? 2 : 1) : 0, gsel[0] == '*' ? "" : gsel, f->path);
+	graph_redraw();
+	dump_side();
+}
+
+static void graph_click(int px, int py)
+{
+	if (py < grect.top + growh()) return; /* the header row */
+	int fi = graph_filehit(px, py);
+	if (fi >= 0) { diff_open(&gdet.f[fi]); return; }
+	int k = graph_hit(px, py), off = gunc > 0;
+	if (k < 0) return;
+	const char *h = k < off ? "*" : gcm[k - off].hash;
+	graph_select(strcmp(gsel, h) ? h : "");
+}
+
+/* mouse in the table: hover, clicks. Returns 1 when the point is in the table (the click is used up) */
+static int graph_mouse(UINT msg, int px, int py)
+{
+	POINT pt = { px, py };
+	if (!rvis || rtab != 2) return 0;
+	int in = PtInRect(&grect, pt);
+	if (msg == WM_MOUSEMOVE) {
+		int k = in ? graph_hit(px, py) : -1;
+		if (k != ghover) { ghover = k; graph_redraw(); }
+		return in;
+	}
+	if (!in) return 0;
+	if (msg == WM_LBUTTONDOWN) { gfocus = 1; graph_click(px, py); }
+	return 1;
+}
+
+/* Esc: close the diff, then the band; only when the last click was in the graph (other Esc go to the shell) */
+static int graph_escape(void)
+{
+	if (!gfocus || !rvis || rtab != 2) return 0;
+	if (gdiff_open) { graph_close_diff(); graph_redraw(); dump_side(); return 1; }
+	if (gsel[0]) { graph_select(""); return 1; }
+	return 0;
+}
+
+static void graph_scroll(int dy)
+{
+	int old = gscroll;
+	gscroll += dy;
+	graph_clamp();
+	if (gscroll != old) { graph_redraw(); dump_side(); }
+}
+
+/* ---- the watcher: any change under the git dirs wakes the window, which compares signatures ---- */
+
+typedef struct { WCHAR dir[2][MAX_PATH]; int n; HANDLE stop; } WatchJob;
+static struct { HANDLE th, stop; WCHAR gd[MAX_PATH], cm[MAX_PATH]; } watch;
+
+static DWORD WINAPI watch_thread(LPVOID arg)
+{
+	WatchJob *w = arg;
+	HANDLE h[3];
+	int n = 0;
+	for (int i = 0; i < w->n; i++) {
+		HANDLE c = FindFirstChangeNotificationW(w->dir[i], TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+		                                                           FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+		if (c != INVALID_HANDLE_VALUE) h[n++] = c;
+	}
+	h[n] = w->stop;
+	while (n > 0) {
+		DWORD r = WaitForMultipleObjects((DWORD)n + 1, h, FALSE, INFINITE);
+		if (r >= WAIT_OBJECT_0 + (DWORD)n) break; /* stop (or an error) */
+		if (WaitForSingleObject(w->stop, 300) == WAIT_OBJECT_0) break; /* git writes a ref in several steps: let them finish */
+		for (int i = 0; i < n; i++) FindNextChangeNotification(h[i]);
+		PostMessageW(hwnd, WM_GITCHG, 0, 0);
+	}
+	for (int i = 0; i < n; i++) FindCloseChangeNotification(h[i]);
+	free(w);
+	return 0;
+}
+
+static void watch_stop(void)
+{
+	if (!watch.th) return;
+	SetEvent(watch.stop);
+	WaitForSingleObject(watch.th, 2000);
+	CloseHandle(watch.th);
+	CloseHandle(watch.stop);
+	watch.th = watch.stop = NULL;
+}
+
+static void watch_start(void)
+{
+	watch_stop();
+	wcscpy(watch.gd, side.gitdir);
+	wcscpy(watch.cm, side.common);
+	if (!side.gitdir[0]) return;
+	WatchJob *w = calloc(1, sizeof *w);
+	if (!w) return;
+	wcscpy(w->dir[w->n++], side.gitdir);
+	if (side.common[0] && _wcsicmp(side.common, side.gitdir)) wcscpy(w->dir[w->n++], side.common);
+	watch.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+	w->stop = watch.stop;
+	if (watch.stop) watch.th = CreateThread(NULL, 0, watch_thread, w, 0, NULL);
+	if (!watch.th) {
+		free(w);
+		if (watch.stop) CloseHandle(watch.stop);
+		watch.stop = NULL;
+	}
+}
+
+/* ---- signature: changes when a commit, checkout, branch, tag or fetch touches the repository ---- */
+
+static unsigned long long fnv(unsigned long long h, unsigned long long v) { return (h ^ v) * 1099511628211ULL; }
+
+static unsigned long long file_sig(unsigned long long h, const WCHAR *dir, const WCHAR *name)
 {
 	WCHAR p[MAX_PATH];
 	WIN32_FILE_ATTRIBUTE_DATA a;
-	if (!dir[0]) return 0;
+	if (!dir[0]) return h;
 	_snwprintf(p, MAX_PATH, L"%ls\\%ls", dir, name);
 	p[MAX_PATH - 1] = 0;
-	if (!GetFileAttributesExW(p, GetFileExInfoStandard, &a)) return 0;
-	return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+	if (!GetFileAttributesExW(p, GetFileExInfoStandard, &a)) return fnv(h, 0);
+	h = fnv(h, ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime);
+	return fnv(h, ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow);
 }
 
-/* changes when a commit, checkout, branch or fetch touches the repository */
+/* every file and folder under dir (names, times, sizes): refs\heads\feat\x is as visible as refs\heads\main */
+static unsigned long long tree_sig(unsigned long long h, const WCHAR *dir, int depth)
+{
+	WCHAR q[MAX_PATH];
+	WIN32_FIND_DATAW fd;
+	_snwprintf(q, MAX_PATH, L"%ls\\*", dir);
+	q[MAX_PATH - 1] = 0;
+	HANDLE f = FindFirstFileW(q, &fd);
+	if (f == INVALID_HANDLE_VALUE) return fnv(h, 1);
+	do {
+		if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+		for (const WCHAR *c = fd.cFileName; *c; c++) h = fnv(h, *c);
+		h = fnv(h, ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime);
+		h = fnv(h, ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
+		if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && depth < 10) {
+			WCHAR sub[MAX_PATH];
+			_snwprintf(sub, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+			sub[MAX_PATH - 1] = 0;
+			h = tree_sig(h, sub, depth + 1);
+		}
+	} while (FindNextFileW(f, &fd));
+	FindClose(f);
+	return h;
+}
+
 static unsigned long long graph_signature(void)
 {
-	return ftime_of(side.gitdir, L"HEAD") + ftime_of(side.gitdir, L"logs\\HEAD") * 3 +
-	       ftime_of(side.common, L"packed-refs") * 5 + ftime_of(side.common, L"refs\\heads") * 7 +
-	       ftime_of(side.common, L"refs\\remotes") * 11 + ftime_of(side.common, L"refs\\tags") * 13;
+	unsigned long long h = 14695981039346656037ULL;
+	WCHAR refs[MAX_PATH];
+	h = file_sig(h, side.gitdir, L"HEAD");
+	h = file_sig(h, side.gitdir, L"index"); /* git add / commit / checkout change what "Uncommitted Changes" counts */
+	h = file_sig(h, side.gitdir, L"logs\\HEAD");
+	h = file_sig(h, side.gitdir, L"FETCH_HEAD");
+	h = file_sig(h, side.gitdir, L"ORIG_HEAD");
+	h = file_sig(h, side.common, L"packed-refs");
+	h = file_sig(h, side.common, L"FETCH_HEAD");
+	h = file_sig(h, side.common, L"ORIG_HEAD");
+	_snwprintf(refs, MAX_PATH, L"%ls\\refs", side.common);
+	refs[MAX_PATH - 1] = 0;
+	return tree_sig(h, refs, 0);
 }
 
 static void graph_refresh(void)
 {
-	if (graph_busy || !graphp) return;
-	unsigned long long sig = graph_signature();
+	if (graph_busy || !diffp) return;
+	if (!side.gitdir[0]) load_repo(); /* a repository may have appeared here (git init) */
+	if (wcscmp(watch.gd, side.gitdir) || wcscmp(watch.cm, side.common)) watch_start();
+	unsigned long long sig = side.gitdir[0] ? graph_signature() : 2; /* 2: not a repository */
 	if (sig == graph_sig) return;
 	graph_sig = sig;
-	WCHAR *dir = _wcsdup(side.dir);
-	if (!dir) return;
+	if (!side.gitdir[0]) {
+		free(gcm); free(grw); free(gunf);
+		gcm = NULL; grw = NULL; gunf = NULL; gn = gcols = gunc = 0;
+		_snwprintf(gmsg, 400, L"ここは git のリポジトリではありません。\n%ls\n\nシェルで cd すると、そのフォルダのグラフが出ます。", side.dir);
+		gmsg[399] = 0;
+		graph_redraw();
+		dump_side();
+		return;
+	}
+	GitJob *j = calloc(1, sizeof *j);
+	if (!j) return;
+	wcscpy(j->dir, side.dir);
+	j->gen = graph_gen;
 	graph_busy = 1;
-	HANDLE th = CreateThread(NULL, 0, graph_thread, dir, 0, NULL);
-	if (th) CloseHandle(th);
-	else { graph_busy = 0; free(dir); }
+	HANDLE th = CreateThread(NULL, 0, graph_thread, j, 0, NULL);
+	if (th) {
+		CloseHandle(th);
+	} else {
+		graph_busy = 0;
+		free(j);
+	}
+}
+
+/* the folder changed: forget the old list, and read the new one at the next check */
+static void graph_reset(void)
+{
+	graph_gen++;
+	graph_sig = 1;
+	free(gcm); free(grw); free(gunf);
+	gcm = NULL; grw = NULL; gunf = NULL; gn = gcols = gunc = gscroll = 0;
+	gsel[0] = 0;
+	ghover = -1;
+	gdet_clear();
+	detail_gen++;
+	wcscpy(gmsg, L"読み込み中…");
+	free(difftext);
+	difftext = NULL;
+	difflen = 0;
+	diff_gen++;
+	diffmsg = "";
+	if (gdiff_open) { gdiff_open = 0; relayout(); }
+	if (diffp) diff_fill(diffp->t->cols, diffp->t->rows);
 }
 
 /* ---------- AI memo: follow the newest Claude Code / Codex session log of this folder ---------- */
@@ -1806,6 +3300,11 @@ static void memo_feed(const char *b, size_t n)
 	np[memo.plen] = 0;
 }
 
+static void ag_poll(void);
+static void ag_reset(int who);
+static void ag_scan_codex(void);
+static void left_redraw(void);
+
 /* read what has been added to the log since the last time */
 static void memo_poll(void)
 {
@@ -1837,6 +3336,7 @@ static void memo_poll(void)
 	}
 	if (GetFileTime(f, NULL, NULL, &ft)) memo.mtime = ft2unix(ft);
 	CloseHandle(f);
+	ag_poll(); /* the agents, from the same log */
 }
 
 /* where to start reading so that the recent part of the log is shown: back from the end until
@@ -1876,7 +3376,11 @@ static void memo_open(const WCHAR *path, int who)
 	memo_clear();
 	memo.off = memo_start(path); /* the recent part only */
 	memo.skip = memo.off > 0;
+	ag_reset(who);               /* the agents come from the whole log */
 	memo_poll();
+	if (who == 2) ag_scan_codex();
+	left_redraw();
+	dump_side();
 }
 
 /* "C:/Users/a/" -> "c:\users\a" for comparing folders */
@@ -1887,41 +3391,266 @@ static void normdir(WCHAR *s)
 	while ((n = wcslen(s)) > 3 && s[n - 1] == L'\\') s[n - 1] = 0;
 }
 
-/* is the Codex log at path a session in this folder? (the log's folder is cached: it never changes,
- * but this folder does when the shell moves) */
-static int codex_here(const WCHAR *path, const WCHAR *name)
+/* What a Codex log says about itself (its first line, session_meta), cached by file name: the folder, and whether it is a
+ * sub-agent's session (then of which parent). It never changes, but the folder we look for does when the shell moves */
+typedef struct {
+	WCHAR name[128], dir[MAX_PATH]; /* dir: the folder the session ran in, normalized */
+	int child, done;                /* child: a sub-agent's session; done: its task_complete was seen */
+	char parent[72], role[40], nick[40], path[96];
+	long long start;                /* when the file was created, unix seconds */
+} CxInfo;
+#define NCX 400
+
+static CxInfo *cx_info(const WCHAR *path, const WCHAR *name)
 {
-	static struct { WCHAR name[128], dir[MAX_PATH]; } cache[64];
+	static CxInfo cx[NCX], unknown;
 	static int next;
 	char cwd[MAX_PATH];
-	WCHAR here_d[MAX_PATH], logd[MAX_PATH] = L"";
-	int here = 0;
-	wcscpy(here_d, side.dir);
-	normdir(here_d);
-	for (int i = 0; i < 64; i++)
-		if (cache[i].name[0] && !wcscmp(cache[i].name, name)) return cache[i].dir[0] && !wcscmp(cache[i].dir, here_d);
-	/* the session_meta line is the first one: read the head of the file */
+	CodexChild ch;
+	for (int i = 0; i < NCX; i++)
+		if (cx[i].name[0] && !wcscmp(cx[i].name, name)) return &cx[i];
+	memset(&unknown, 0, sizeof unknown);
 	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
 	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f != INVALID_HANDLE_VALUE) {
-		char *b = malloc(65537);
-		DWORD got = 0;
-		if (b && ReadFile(f, b, 65536, &got, NULL)) {
-			b[got] = 0;
-			if (side_codex_cwd(b, cwd, sizeof cwd)) {
-				u2w(cwd, logd, MAX_PATH);
-				normdir(logd);
-				here = !wcscmp(logd, here_d);
+	if (f == INVALID_HANDLE_VALUE) return &unknown;
+	char *b = malloc(65537);
+	DWORD got = 0;
+	FILETIME created;
+	int ok = 0;
+	/* the session_meta line is the first one: read the head of the file */
+	if (b && ReadFile(f, b, 65536, &got, NULL)) {
+		b[got] = 0;
+		if (side_codex_cwd(b, cwd, sizeof cwd)) {
+			ok = 1;
+			u2w(cwd, unknown.dir, MAX_PATH);
+			normdir(unknown.dir);
+			if (side_codex_child(b, &ch) && ch.child) {
+				unknown.child = 1;
+				snprintf(unknown.parent, sizeof unknown.parent, "%s", ch.parent);
+				snprintf(unknown.role, sizeof unknown.role, "%s", ch.role);
+				snprintf(unknown.nick, sizeof unknown.nick, "%s", ch.nick);
+				snprintf(unknown.path, sizeof unknown.path, "%s", ch.path);
 			}
+			if (GetFileTime(f, &created, NULL, NULL)) unknown.start = ft2unix(created);
+		}
+	}
+	free(b);
+	CloseHandle(f);
+	if (!ok) { memset(&unknown, 0, sizeof unknown); return &unknown; } /* not written yet: look again next time */
+	wcsncpy(unknown.name, name, 127);
+	cx[next] = unknown;
+	CxInfo *r = &cx[next];
+	next = (next + 1) % NCX;
+	return r;
+}
+
+/* is the Codex log at path a session of the user in this folder? A sub-agent's session never is: the AI memo
+ * must not hop onto it */
+static int codex_here(const WCHAR *path, const WCHAR *name)
+{
+	WCHAR here_d[MAX_PATH];
+	wcscpy(here_d, side.dir);
+	normdir(here_d);
+	CxInfo *c = cx_info(path, name);
+	return c->dir[0] && !c->child && !wcscmp(c->dir, here_d);
+}
+
+/* "rollout-2026-11-27T13-52-23-01a21b53-2174-7040-a9cf-8709508a0012.jsonl" -> the thread id at the end */
+static int cx_id(const WCHAR *name, char *out)
+{
+	size_t n = wcslen(name);
+	if (n < 6 + 36) return 0;
+	for (int i = 0; i < 36; i++) {
+		WCHAR c = name[n - 6 - 36 + i];
+		if (c > 127) return 0;
+		out[i] = (char)c;
+	}
+	out[36] = 0;
+	return 1;
+}
+
+/* ---------- the agents (係): who the followed AI started, and whether they are still running ---------- */
+
+/* A second reader of the same log, from the very start of the file (an agent may have begun long before the part the
+ * AI memo shows). Claude: Agent tool calls, and the end as a task-notification (or a foreground agent's result).
+ * Codex: the sub-agents' own session logs, found by parent_thread_id (ag_scan_codex) */
+static struct { long long off; char *part; size_t plen; MemoState st; } agr;
+
+static void left_redraw(void)
+{
+	if (!memdc || mx <= 0) return;
+	drawleft(mx - divw());
+	InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void ag_reset(int who)
+{
+	ag.n = 0;
+	ag.who = who;
+	free(agr.part);
+	memset(&agr, 0, sizeof agr);
+	agr.st.agents = 1;
+}
+
+static Agent *ag_find(const char *id)
+{
+	for (int i = 0; i < ag.n; i++)
+		if (!strcmp(ag.a[i].id, id)) return &ag.a[i];
+	return NULL;
+}
+
+/* add an agent (kept in the order they started); when full, the oldest finished one goes, else the oldest */
+static Agent *ag_add(const char *id, const char *kind, const char *desc, long long start)
+{
+	Agent *a = ag_find(id);
+	if (a) return a;
+	if (ag.n == MAXAG) {
+		int drop = 0;
+		for (int i = 0; i < ag.n; i++)
+			if (ag.a[i].state != 0) { drop = i; break; }
+		memmove(&ag.a[drop], &ag.a[drop + 1], (size_t)(ag.n - drop - 1) * sizeof ag.a[0]);
+		ag.n--;
+	}
+	if (start <= 0) start = (long long)time(NULL);
+	int at = ag.n;
+	while (at > 0 && ag.a[at - 1].start > start) at--;
+	memmove(&ag.a[at + 1], &ag.a[at], (size_t)(ag.n - at) * sizeof ag.a[0]);
+	a = &ag.a[at];
+	memset(a, 0, sizeof *a);
+	snprintf(a->id, sizeof a->id, "%s", id);
+	snprintf(a->kind, sizeof a->kind, "%s", kind);
+	clean(a->desc, desc, sizeof a->desc);
+	a->start = start;
+	ag.n++;
+	return a;
+}
+
+static int ag_changed;
+
+static void ag_emit(void *ud, int kind, long long when, const char *name, const char *text)
+{
+	(void)ud;
+	if (ag.who != 1) return;
+	if (kind == MEMO_AGENT) {
+		char type[48];
+		const char *sep = strstr(text, MEMO_SEP);
+		size_t k = sep ? (size_t)(sep - text) : strlen(text);
+		if (k >= sizeof type) k = sizeof type - 1;
+		memcpy(type, text, k);
+		type[k] = 0;
+		ag_add(name, type, sep ? sep + strlen(MEMO_SEP) : "", when);
+		ag_changed = 1;
+	} else if (kind == MEMO_AGENT_DONE) {
+		Agent *a = ag_find(name); /* an id of a background command is not one of ours */
+		if (a) {
+			a->state = !strcmp(text, "completed") ? 1 : 2;
+			a->end = when > 0 ? when : (long long)time(NULL);
+			ag_changed = 1;
+		}
+	}
+}
+
+static void ag_feed(const char *b, size_t n)
+{
+	if (agr.plen + n > (64u << 20)) agr.plen = 0; /* a runaway line: drop it */
+	char *np = realloc(agr.part, agr.plen + n + 1);
+	if (!np) return;
+	agr.part = np;
+	memcpy(np + agr.plen, b, n);
+	agr.plen += n;
+	np[agr.plen] = 0;
+	char *s = np, *e = np + agr.plen, *nl;
+	while ((nl = memchr(s, '\n', (size_t)(e - s))) != NULL) {
+		*nl = 0;
+		/* only the lines that can matter: agent calls, results (they carry a tool_use_id) and notifications */
+		if (strstr(s, "\"Agent\"") || strstr(s, "\"Task\"") || strstr(s, "tool_use_id") || strstr(s, "task-notification"))
+			side_memo_line(s, &agr.st, ag_emit, NULL);
+		s = nl + 1;
+	}
+	agr.plen = (size_t)(e - s);
+	memmove(np, s, agr.plen);
+	np[agr.plen] = 0;
+}
+
+/* read what the followed Claude log has gained since the last time (the whole file the first time, 16 MB a call) */
+static void ag_poll(void)
+{
+	if (ag.who != 1 || !memo.path[0]) return;
+	HANDLE f = CreateFileW(memo.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	LARGE_INTEGER sz;
+	if (GetFileSizeEx(f, &sz)) {
+		if (sz.QuadPart < agr.off) ag_reset(ag.who); /* rewritten */
+		LARGE_INTEGER o;
+		o.QuadPart = agr.off;
+		long long left = sz.QuadPart - agr.off;
+		if (left > (16 << 20)) left = 16 << 20;
+		char *b = left > 0 && SetFilePointerEx(f, o, NULL, FILE_BEGIN) ? malloc(65536) : NULL;
+		while (b && left > 0) {
+			DWORD got = 0, want = left > 65536 ? 65536 : (DWORD)left;
+			if (!ReadFile(f, b, want, &got, NULL) || !got) break;
+			ag_feed(b, got);
+			agr.off += got;
+			left -= got;
 		}
 		free(b);
-		CloseHandle(f);
 	}
-	wcsncpy(cache[next].name, name, 127);
-	cache[next].name[127] = 0;
-	wcscpy(cache[next].dir, logd);
-	next = (next + 1) % 64;
-	return here;
+	CloseHandle(f);
+	if (ag_changed) { ag_changed = 0; left_redraw(); dump_side(); }
+}
+
+/* Codex: the agents are the sub-agent sessions (today's and yesterday's logs) whose parent is the followed session */
+static void ag_scan_codex(void)
+{
+	char pid[48];
+	WCHAR root[MAX_PATH];
+	const WCHAR *nm = wcsrchr(memo.path, L'\\');
+	int changed = 0;
+	if (ag.who != 2 || !nm || !cx_id(nm + 1, pid)) return;
+	if (!homedir(L"CODEX_HOME", L".codex", root) || wcslen(root) > MAX_PATH - 64) return;
+	wcscat(root, L"\\sessions");
+	time_t now = time(NULL);
+	for (int day = 0; day < 2; day++) {
+		time_t tt = now - (time_t)day * 86400;
+		struct tm *l = localtime(&tt);
+		WCHAR dp[MAX_PATH], f[64][128];
+		long long mt[64];
+		if (!l) continue;
+		_snwprintf(dp, MAX_PATH, L"%ls\\%04d\\%02d\\%02d", root, l->tm_year + 1900, l->tm_mon + 1, l->tm_mday);
+		dp[MAX_PATH - 1] = 0;
+		int nf = listdir(dp, L"*.jsonl", 0, f, mt, 64);
+		for (int i = 0; i < nf; i++) {
+			WCHAR fp[MAX_PATH];
+			char tid[48];
+			_snwprintf(fp, MAX_PATH, L"%ls\\%ls", dp, f[i]);
+			fp[MAX_PATH - 1] = 0;
+			CxInfo *c = cx_info(fp, f[i]);
+			if (!c->child || strcmp(c->parent, pid) || !cx_id(f[i], tid)) continue;
+			if (!c->done) { /* the end: task_complete is the last thing written */
+				char *tail = slurp(fp, 65536, NULL);
+				c->done = tail && side_codex_done(tail);
+				free(tail);
+			}
+			const char *task = strrchr(c->path, '/');
+			Agent *a = ag_find(tid);
+			if (!a) { a = ag_add(tid, c->role[0] ? c->role : "agent", task ? task + 1 : c->nick, c->start); changed = 1; }
+			int state = c->done ? 1 : 0;
+			long long end = c->done ? mt[i] : 0;
+			if (a->state != state || a->end != end) { a->state = state; a->end = end; changed = 1; }
+			if (a->start == 0) a->start = c->start;
+		}
+	}
+	if (changed || ag_changed) { ag_changed = 0; left_redraw(); dump_side(); }
+}
+
+/* every 0.7 s: the Codex children's state, the pulse of the yellow dots, the elapsed times */
+static void ag_tick(void)
+{
+	int before = ag.n;
+	if (ag.who == 2) ag_scan_codex();
+	ag.phase ^= 1;
+	if (ag.who && ag_running() > 0 && ag.n == before) left_redraw();
 }
 
 /* follow the newest log of this folder: Claude Code's or Codex's, whichever was written last */
@@ -1979,6 +3708,7 @@ static void memo_pick(void)
 	} else if (!bw && !memo.any) {
 		memo.who = 0;
 		memo.path[0] = 0;
+		if (ag.who) { ag_reset(0); left_redraw(); }
 		if (!thinkp->t->sb_len && thinkp->t->cy == 0 && thinkp->t->cx == 0)
 			memo_put(thinkp->t, "このフォルダの Claude Code / Codex の記録は、まだありません");
 	}
@@ -2000,10 +3730,11 @@ static void setdir(const char *u8)
 	if (!wcscmp(a, b)) return;
 	wcscpy(side.dir, w);
 	load_side();
-	graph_sig = 1; /* never a real signature: the next check runs git in the new folder */
+	graph_reset(); /* forget the old folder's list; the next check runs git in the new folder */
 	graph_refresh();
 	memo.who = 0;  /* forget the old folder's log, then look for this one's */
 	memo.path[0] = 0;
+	ag_reset(0);
 	memo_clear();
 	memo_pick();
 	drawsides();
@@ -2138,6 +3869,7 @@ static int keydown(WPARAM vk)
 {
 	int mods = kmods(), k = 0;
 	if (!mainp) return 0;
+	if (vk == VK_ESCAPE && mods == 0 && graph_escape()) return 1; /* the graph's band / diff, after a click there */
 	if (vk == VK_F4 && mods == TM_ALT) return 0; /* let Alt+F4 close the window */
 	/* like Windows Terminal / PowerShell: Ctrl+C copies while text is selected (otherwise it is ^C), Ctrl+V pastes */
 	if (mods == TM_CTRL && vk == 'C' && selp && selp->t->sel) {
@@ -2154,11 +3886,11 @@ static int keydown(WPARAM vk)
 		case VK_RIGHT: /* to the right terminal */
 			if (rvis) { settab(0); setfocus(rtermp); }
 			return 1;
-		case VK_LEFT: setfocus(mainp); return 1;
+		case VK_LEFT: setfocus(edp ? edp : mainp); return 1; /* the middle: the editor while it is open */
 		}
 	}
 	if (focusp->dead) { /* the right terminal's shell has exited: Enter starts it again */
-		if (vk == VK_RETURN && spawn(focusp, cfg.sideshell)) say(focusp, "\r\n");
+		if (vk == VK_RETURN && spawn(focusp, cfg.sideshell, NULL)) say(focusp, "\r\n");
 		return 1;
 	}
 	if (mods == TM_CTRL) {
@@ -2218,7 +3950,7 @@ static void charin(WCHAR c, int alt)
 /* the visible pane under (px, py) */
 static Pane *paneat(int px, int py)
 {
-	Pane *ps[NPANES] = { mainp, rtermp, graphp, thinkp, toolp };
+	Pane *ps[NPANES] = { mainp, rtermp, diffp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++) {
 		Pane *p = ps[i];
 		if (visible(p) && px >= p->x && px < p->x + p->w && py >= p->y && py < p->y + p->h) return p;
@@ -2264,11 +3996,13 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 		if (msg == WM_LBUTTONDOWN) { settab(ti); if (ti == 0) setfocus(rtermp); }
 		return;
 	}
+	if (msg == WM_LBUTTONDOWN) gfocus = 0;
+	if (!selecting && graph_mouse(msg, px, py)) return; /* the commit table: hover, clicks */
 	Pane *p = selecting ? selp : paneat(px, py);
 	if (!p) return;
 	Term *t = p->t;
 	/* a click moves the keyboard to a terminal; the graph and the memo only take selections */
-	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && (p == mainp || p == rtermp)) setfocus(p);
+	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && (p == mainp || p == rtermp || p == edp)) setfocus(p);
 	int x = clampi((px - p->x - pad) / cw, 0, t->cols - 1), y = clampi((py - p->y - pad) / ch, 0, t->rows - 1);
 	if (px < p->x + pad) x = 0;
 	if (py < p->y + pad) y = 0;
@@ -2330,6 +4064,78 @@ static void ime_position(void)
 	ImmReleaseContext(hwnd, imc);
 }
 
+/* ---------- the editor over the main column ("nterm --open FILE [+LINE]") ---------- */
+
+static int isfile(const WCHAR *p);
+
+/* the editor command: NTERM_EDITOR, else editor= in nterm.ini, else vim.exe on PATH, else Git's */
+static void pick_editor(WCHAR *out, int n)
+{
+	WCHAR env[MAX_PATH], tmp[MAX_PATH];
+	if (GetEnvironmentVariableW(L"NTERM_EDITOR", out, n) && out[0]) return;
+	if (cfg.editor[0]) { _snwprintf(out, n, L"%ls", cfg.editor); out[n - 1] = 0; return; }
+	if (SearchPathW(NULL, L"vim.exe", NULL, MAX_PATH, tmp, NULL)) {
+		_snwprintf(out, n, L"\"%ls\"", tmp); out[n - 1] = 0; return;
+	}
+	static const WCHAR *const roots[] = { L"ProgramFiles", L"ProgramW6432", L"LOCALAPPDATA" };
+	for (int i = 0; i < 3; i++) {
+		if (!GetEnvironmentVariableW(roots[i], env, MAX_PATH)) continue;
+		_snwprintf(tmp, MAX_PATH, i == 2 ? L"%ls\\Programs\\Git\\usr\\bin\\vim.exe" : L"%ls\\Git\\usr\\bin\\vim.exe", env);
+		tmp[MAX_PATH - 1] = 0;
+		if (isfile(tmp)) { _snwprintf(out, n, L"\"%ls\"", tmp); out[n - 1] = 0; return; }
+	}
+	_snwprintf(out, n, L"\"C:\\Program Files\\Git\\usr\\bin\\vim.exe\"");
+	out[n - 1] = 0;
+}
+
+/* put the editor over the main column. When it is already open, only the keyboard moves to it */
+static void openedit(const WCHAR *cwd, const WCHAR *path, int line)
+{
+	if (!mainp) return;
+	if (edp) { setfocus(edp); return; }
+	WCHAR ed[2048], cmd[4096];
+	pick_editor(ed, 2048);
+	if (line > 0) _snwprintf(cmd, 4096, L"%ls +%d \"%ls\"", ed, line, path);
+	else _snwprintf(cmd, 4096, L"%ls \"%ls\"", ed, path);
+	cmd[4095] = 0;
+	edp = newpane();
+	if (!edp) return;
+	fitpane(edp, mx, 0, mw, wh);
+	DWORD a = cwd[0] ? GetFileAttributesW(cwd) : INVALID_FILE_ATTRIBUTES;
+	/* msys vim reads the encoding from the locale; without LANG it shows UTF-8 text as bytes. Set it just for this start */
+	int setlang = !GetEnvironmentVariableW(L"LANG", NULL, 0) && !GetEnvironmentVariableW(L"LC_ALL", NULL, 0) &&
+	              !GetEnvironmentVariableW(L"LC_CTYPE", NULL, 0);
+	if (setlang) SetEnvironmentVariableW(L"LANG", L"C.UTF-8");
+	int ok = spawn(edp, cmd, a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? cwd : NULL);
+	if (setlang) SetEnvironmentVariableW(L"LANG", NULL);
+	if (!ok) {
+		freepane(edp);
+		edp = NULL;
+		say(mainp, "\r\n\033[90m[エディタを起動できませんでした。nterm.ini の editor= か NTERM_EDITOR を確かめてください]\033[0m\r\n");
+		return;
+	}
+	setfocus(edp);
+	drawsides();
+	render();
+}
+
+/* the editor's process has ended: drop it, give the keyboard back to the main terminal and redraw it all */
+static void closeedit(void)
+{
+	Pane *e = edp;
+	if (!e) return;
+	dumpscreen(e->t, L"NTERM_DUMP_OPEN");
+	edp = NULL;
+	if (selp == e) { selp = NULL; selecting = 0; }
+	if (focusp != e) term_focus(focusp->t, 0);
+	focusp = DP = mainp;
+	term_focus(mainp->t, 1);
+	resetblink();
+	freepane(e);
+	drawsides(); /* paints the main column's frame and marks every row to draw again */
+	render();
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
 	if (!hwnd) hwnd = h;
@@ -2346,11 +4152,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			drawsides();
 			render();
 		} else if (wp == TIMER_GRAPH && mainp) {
+			static int gticks;
+			if (++gticks % 5 == 0 && rvis && rtab == 2) graph_sig = 1; /* every ~10 s while the tab is open: the work tree's edits are not under .git */
 			graph_refresh();
 		} else if (wp == TIMER_MEMO && mainp) {
 			static int ticks;
 			if (++ticks % 4 == 0) memo_pick(); /* about every 3 s: has another session become the newest? */
 			memo_poll();
+			ag_tick();
 		} else if (wp == TIMER_BLINK && mainp) {
 			blink_on = !blink_on;
 			T->dirty[T->cy] = 1;
@@ -2364,21 +4173,39 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		if (tb->pc) { pClosePC(tb->pc); tb->pc = NULL; }
 		WaitForSingleObject(tb->rth, 3000);
 		drain(tb);
-		if (tb == mainp) { dumpscreen(tb->t); closeall(); return 0; }
+		if (tb == mainp) { dumpscreen(tb->t, L"NTERM_DUMP"); closeall(); return 0; }
+		if (tb == edp) { closeedit(); return 0; }
 		stoppane(tb); /* the right terminal: keep the pane, offer a restart */
 		tb->dead = 1;
 		say(tb, "\r\n\033[90m[終了しました。Enter で開き直します]\033[0m\r\n");
 		return 0;
 	}
+	case WM_COPYDATA: { /* "nterm --open": cwd, path, line as three NUL terminated strings */
+		const COPYDATASTRUCT *cd = (const COPYDATASTRUCT *)lp;
+		if (!mainp || !cd || cd->dwData != OPEN_MAGIC || !cd->lpData || cd->cbData < 3 * sizeof(WCHAR) || cd->cbData > 65536)
+			return FALSE;
+		size_t n = cd->cbData / sizeof(WCHAR);
+		WCHAR *b = calloc(n + 1, sizeof(WCHAR));
+		if (!b) return FALSE;
+		memcpy(b, cd->lpData, n * sizeof(WCHAR));
+		const WCHAR *cwd = b, *path = cwd + wcslen(cwd) + 1;
+		const WCHAR *ln = path < b + n ? path + wcslen(path) + 1 : b + n;
+		if (ln > b + n) ln = b + n;
+		if (path < b + n && *path) openedit(cwd, path, _wtoi(ln));
+		free(b);
+		return TRUE;
+	}
 	case WM_GRAPH:
-		free(graphtext);
-		graphtext = (char *)lp;
-		graphlen = graphtext ? (size_t)wp : 0;
-		graph_busy = 0;
-		if (graphp) {
-			graph_fill(graphp->t->cols, graphp->t->rows);
-			schedule();
-		}
+		if (lp) graph_done((GitRes *)lp);
+		return 0;
+	case WM_DIFF:
+		if (lp) diff_done((GitRes *)lp);
+		return 0;
+	case WM_DETAIL:
+		if (lp) detail_done((GitRes *)lp);
+		return 0;
+	case WM_GITCHG: /* something under .git changed: compare signatures now rather than at the next 2 s tick */
+		if (mainp) graph_refresh();
 		return 0;
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
@@ -2427,6 +4254,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		}
 		if (ks & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
+		if (graph_active() && PtInRect(&grect, p)) { graph_scroll((up ? -3 : 3) * growh()); return 0; }
 		Pane *pp = paneat(p.x, p.y);
 		if (!pp) return 0;
 		Term *t = pp->t;
@@ -2442,7 +4270,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			GetCursorPos(&p);
 			ScreenToClient(h, &p);
 			LPCWSTR c = (dragging || ondivider(p.x)) ? IDC_SIZEWE
-			            : (tabat(p.x, p.y) >= 0 || PtInRect(&newbtn, p)) ? IDC_HAND
+			            : (tabat(p.x, p.y) >= 0 || PtInRect(&newbtn, p) || graph_hit(p.x, p.y) >= 0) ? IDC_HAND
 			            : paneat(p.x, p.y) ? IDC_IBEAM : IDC_ARROW;
 			SetCursor(LoadCursorW(NULL, c));
 			return TRUE;
@@ -2528,12 +4356,73 @@ static const WCHAR *default_shell(WCHAR *buf, int n)
 	return GetEnvironmentVariableW(L"COMSPEC", buf, n) ? buf : L"cmd.exe";
 }
 
+/* "/c/Users/a" and "/cygdrive/c/x" (what Git Bash passes) -> "C:\Users\a"; slashes become backslashes */
+static void msys_path(WCHAR *p)
+{
+	int o = wcsncmp(p, L"/cygdrive/", 10) ? 0 : 9;
+	if (p[o] == L'/' && ((p[o + 1] >= L'a' && p[o + 1] <= L'z') || (p[o + 1] >= L'A' && p[o + 1] <= L'Z')) &&
+	    (p[o + 2] == L'/' || p[o + 2] == 0)) {
+		WCHAR rest[MAX_PATH];
+		WCHAR drive = p[o + 1];
+		wcsncpy(rest, p + o + 2, MAX_PATH - 1);
+		rest[MAX_PATH - 1] = 0;
+		_snwprintf(p, MAX_PATH, L"%lc:%ls", drive, rest[0] ? rest : L"\\");
+		p[MAX_PATH - 1] = 0;
+	}
+	for (WCHAR *c = p; *c; c++)
+		if (*c == L'/') *c = L'\\';
+}
+
+static void errout(const char *msg)
+{
+	HANDLE e = GetStdHandle(STD_ERROR_HANDLE);
+	DWORD w;
+	if (e && e != INVALID_HANDLE_VALUE) WriteFile(e, msg, (DWORD)strlen(msg), &w, NULL);
+}
+
+/* nterm --open FILE [+LINE]: ask the nterm window this shell runs in (NTERM_HWND) to open the file.
+ * It only sends and exits: 0 sent, 1 not inside nterm / no such window / bad arguments */
+static int send_open(int argc, WCHAR **argv)
+{
+	WCHAR hs[32], file[MAX_PATH] = L"", full[MAX_PATH], cwd[MAX_PATH], msg[MAX_PATH * 2 + 16], *p = msg;
+	int line = 0;
+	DWORD n = GetEnvironmentVariableW(L"NTERM_HWND", hs, 32);
+	if (!n || n >= 32) { errout("nterm --open: NTERM_HWND is not set (run it from a shell inside nterm)\n"); return 1; }
+	HWND h = (HWND)(UINT_PTR)_wcstoui64(hs, NULL, 10);
+	if (!IsWindow(h)) { errout("nterm --open: the nterm window is gone\n"); return 1; }
+	for (int i = 2; i < argc; i++) {
+		if (argv[i][0] == L'+' && argv[i][1] >= L'0' && argv[i][1] <= L'9') line = _wtoi(argv[i] + 1);
+		else if (!file[0]) { wcsncpy(file, argv[i], MAX_PATH - 1); file[MAX_PATH - 1] = 0; }
+	}
+	if (!file[0]) { errout("usage: nterm --open FILE [+LINE]\n"); return 1; }
+	msys_path(file);
+	n = GetFullPathNameW(file, MAX_PATH, full, NULL);
+	if (!n || n >= MAX_PATH) { errout("nterm --open: bad path\n"); return 1; }
+	if (!GetCurrentDirectoryW(MAX_PATH, cwd)) cwd[0] = 0;
+	/* cwd, path, line: three strings, each ended by a NUL */
+	wcscpy(p, cwd); p += wcslen(cwd) + 1;
+	wcscpy(p, full); p += wcslen(full) + 1;
+	p += _snwprintf(p, 12, L"%d", line) + 1;
+	COPYDATASTRUCT cd;
+	cd.dwData = OPEN_MAGIC;
+	cd.cbData = (DWORD)((p - msg) * sizeof(WCHAR));
+	cd.lpData = msg;
+	DWORD_PTR res = 0;
+	if (!SendMessageTimeoutW(h, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 10000, &res) || !res) {
+		errout("nterm --open: the nterm window did not take it\n");
+		return 1;
+	}
+	return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
 	(void)prev; (void)cmd;
 	int argc;
 	WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 	const WCHAR *title = L"nterm";
+
+	if (argv && argc >= 2 && !wcscmp(argv[1], L"--open")) return send_open(argc, argv);
 
 	/* per-monitor DPI awareness (Windows 10 1703+), falling back to system DPI */
 	HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -2606,6 +4495,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		RECT r2 = { 0, 0, winwidth(), 2 * pad + cfg.rows * ch };
 		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
 		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
+	}
+	/* the shells nterm starts: where to send "nterm --open", and nterm.exe's folder first on PATH */
+	{
+		WCHAR hs[32], exe[MAX_PATH];
+		_snwprintf(hs, 32, L"%llu", (unsigned long long)(UINT_PTR)hwnd);
+		hs[31] = 0;
+		SetEnvironmentVariableW(L"NTERM_HWND", hs);
+		DWORD en = GetModuleFileNameW(NULL, exe, MAX_PATH);
+		WCHAR *sl = en && en < MAX_PATH ? wcsrchr(exe, L'\\') : NULL;
+		if (sl) {
+			*sl = 0;
+			DWORD pn = GetEnvironmentVariableW(L"PATH", NULL, 0);
+			WCHAR *np = malloc((wcslen(exe) + pn + 2) * sizeof(WCHAR));
+			if (np) {
+				wcscpy(np, exe);
+				if (pn > 1) { wcscat(np, L";"); GetEnvironmentVariableW(L"PATH", np + wcslen(np), pn); }
+				SetEnvironmentVariableW(L"PATH", np);
+				free(np);
+			}
+		}
 	}
 	setup_glass();
 	style_titlebar();
