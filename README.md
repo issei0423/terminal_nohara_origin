@@ -50,6 +50,7 @@ nterm [-f フォント] [-s サイズ] [-g 列x行] [-t タイトル] [-e コマ
 自分だけの設定（背景の絵など）は `%APPDATA%` 側に書くと、リポジトリを汚しません。
 サンプルはリポジトリの `nterm.ini` にあります。フォント、日本語フォント、サイズ、行間、余白、
 テーマ（`dark` / `light`）、色、透明度、3列の比率（`layout=2:6:2`）、カーソル点滅、起動するシェル（`powershell.exe`、`wsl.exe` など）を設定できます。
+シェルの既定は Git Bash（Git for Windows が入っていれば。`ls` や `grep` が使えます）、無ければ PowerShell、それも無ければ cmd.exe です。
 
 背景を透かす設定です（Windows 11）：
 
@@ -78,10 +79,10 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 | 左右の列の幅を変える | 列の境目をドラッグ |
 | 右の列のタブ（端末・AIメモ・グラフ） | タブをクリック |
 | 入力先を右の端末 / メインへ | クリック、または Ctrl+Shift+→ / Ctrl+Shift+← |
-| コピー | 選択するだけ（または Ctrl+Shift+C） |
-| 貼り付け | Ctrl+Shift+V、Shift+Insert、右クリック |
+| コピー | 選択するだけ。Ctrl+C（選んでいるとき。選んでいなければ中断）、Ctrl+Shift+C、選んだところで右クリック |
+| 貼り付け | Ctrl+V、Ctrl+Shift+V、Shift+Insert、右クリック |
 | 文字サイズ | Ctrl+ホイール、Ctrl+`+` / Ctrl+`-` / Ctrl+0 |
-| 透明度 | Ctrl+Shift+ホイール |
+| 透明度 | Ctrl+Shift+ホイール（`glass` のときは背景だけ。文字は濃いまま） |
 | URL を開く | Ctrl+クリック |
 | スクロールバック | Shift+PageUp / Shift+PageDown、ホイール |
 | 単語選択 / 行選択 | ダブルクリック / トリプルクリック |

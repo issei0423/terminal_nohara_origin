@@ -2062,6 +2062,14 @@ static int keydown(WPARAM vk)
 	int mods = kmods(), k = 0;
 	if (!mainp) return 0;
 	if (vk == VK_F4 && mods == TM_ALT) return 0; /* let Alt+F4 close the window */
+	/* like Windows Terminal / PowerShell: Ctrl+C copies while text is selected (otherwise it is ^C), Ctrl+V pastes */
+	if (mods == TM_CTRL && vk == 'C' && selp && selp->t->sel) {
+		copy_sel(selp->t);
+		term_sel_clear(selp->t);
+		schedule();
+		return 1;
+	}
+	if (mods == TM_CTRL && vk == 'V') { paste_clip(); return 1; }
 	if (mods == (TM_CTRL | TM_SHIFT)) {
 		switch (vk) {
 		case 'C': copy_sel(selp ? selp->t : T); return 1;
@@ -2216,6 +2224,9 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 		selecting = 0;
 		if (nclicks == 1 && t->sx == t->ex && t->sy == t->ey) term_sel_clear(t);
 		else copy_sel(t); /* copy on select */
+	} else if (b == 2 && press && t->sel) { /* right click on a selection copies it, like conhost */
+		copy_sel(t);
+		term_sel_clear(t);
 	} else if ((b == 1 || b == 2) && press) {
 		paste_clip();
 	}
@@ -2323,7 +2334,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
 		ScreenToClient(h, &p);
 		int up = GET_WHEEL_DELTA_WPARAM(wp) > 0, ks = GET_KEYSTATE_WPARAM(wp);
-		if ((ks & MK_CONTROL) && (ks & MK_SHIFT)) { setopacity(opacity + (up ? 5 : -5)); return 0; }
+		if ((ks & MK_CONTROL) && (ks & MK_SHIFT)) {
+			if (cfg.glass) { /* glass: only the background gets thinner, text stays solid */
+				int a = cfg.glass_alpha + (up ? 5 : -5);
+				cfg.glass_alpha = a < 0 ? 0 : a > 100 ? 100 : a;
+				InvalidateRect(hwnd, NULL, FALSE);
+			} else {
+				setopacity(opacity + (up ? 5 : -5));
+			}
+			return 0;
+		}
 		if (ks & MK_CONTROL) { setfontsize(fontsize + (up ? 1 : -1)); return 0; }
 		Pane *pp = paneat(p.x, p.y);
 		if (!pp) return 0;
@@ -2389,6 +2409,42 @@ static WCHAR *build_cmdline(int argc, WCHAR **argv, int start)
 	return s;
 }
 
+
+/* the main shell when nterm.ini has no shell=: Git Bash (ls, grep, ... work), else PowerShell, else cmd.exe */
+static int isfile(const WCHAR *p)
+{
+	DWORD a = GetFileAttributesW(p);
+	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static const WCHAR *default_shell(WCHAR *buf, int n)
+{
+	WCHAR git[MAX_PATH], bash[MAX_PATH], env[MAX_PATH];
+	int found = 0;
+	/* git.exe on PATH lives in <Git>\cmd or <Git>\bin; bash.exe is in <Git>\bin */
+	if (SearchPathW(NULL, L"git.exe", NULL, MAX_PATH, git, NULL)) {
+		WCHAR *s = wcsrchr(git, L'\\');
+		if (s) { *s = 0; s = wcsrchr(git, L'\\'); }
+		if (s) { *s = 0; _snwprintf(bash, MAX_PATH, L"%ls\\bin\\bash.exe", git); bash[MAX_PATH - 1] = 0; found = isfile(bash); }
+	}
+	static const WCHAR *const roots[] = { L"ProgramFiles", L"ProgramW6432", L"LOCALAPPDATA" };
+	for (int i = 0; !found && i < 3; i++) {
+		if (!GetEnvironmentVariableW(roots[i], env, MAX_PATH)) continue;
+		_snwprintf(bash, MAX_PATH, i == 2 ? L"%ls\\Programs\\Git\\bin\\bash.exe" : L"%ls\\Git\\bin\\bash.exe", env);
+		bash[MAX_PATH - 1] = 0;
+		found = isfile(bash);
+	}
+	if (found) {
+		SetEnvironmentVariableW(L"CHERE_INVOKING", L"1"); /* stay in the folder nterm was started in */
+		_snwprintf(buf, n, L"\"%ls\" --login -i", bash);
+		buf[n - 1] = 0;
+		return buf;
+	}
+	if (SearchPathW(NULL, L"pwsh.exe", NULL, MAX_PATH, git, NULL)) return L"pwsh.exe -NoLogo";
+	if (SearchPathW(NULL, L"powershell.exe", NULL, MAX_PATH, git, NULL)) return L"powershell.exe -NoLogo";
+	return GetEnvironmentVariableW(L"COMSPEC", buf, n) ? buf : L"cmd.exe";
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
 	(void)prev; (void)cmd;
@@ -2419,9 +2475,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		}
 	}
 	if (!startcmd) {
-		WCHAR buf[MAX_PATH];
+		WCHAR buf[MAX_PATH * 2];
 		const WCHAR *sh = cfg.shell;
-		if (!*sh) sh = GetEnvironmentVariableW(L"COMSPEC", buf, MAX_PATH) ? buf : L"cmd.exe";
+		if (!*sh) sh = default_shell(buf, MAX_PATH * 2);
 		startcmd = _wcsdup(sh);
 	}
 	SetEnvironmentVariableW(L"TERM", L"xterm-256color");
