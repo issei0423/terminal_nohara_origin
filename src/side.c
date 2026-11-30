@@ -351,11 +351,93 @@ static int emit_text(MemoFn fn, void *ud, int kind, long long when, const char *
 	return n;
 }
 
+static int agents_on(const MemoState *st)
+{
+	return st && st->agents;
+}
+
+static int is_agent_tool(const char *name)
+{
+	return name && (!strcmp(name, "Agent") || !strcmp(name, "Task"));
+}
+
+/* does the text in [b, e) contain s? */
+static int span_has(const char *b, const char *e, const char *s)
+{
+	size_t n = strlen(s);
+	for (; b && e && b + n <= e; b++)
+		if (!memcmp(b, s, n)) return 1;
+	return 0;
+}
+
+/* "<tag>value</tag>" inside [s, end): value into out (trimmed). Returns 1 when found */
+static int tag_text(const char *s, const char *end, const char *tag, char *out, size_t n)
+{
+	char open[48], close[48];
+	snprintf(open, sizeof open, "<%s>", tag);
+	snprintf(close, sizeof close, "</%s>", tag);
+	out[0] = 0;
+	for (const char *p = s; p && p + strlen(open) <= end; p++) {
+		if (memcmp(p, open, strlen(open))) continue;
+		const char *b = p + strlen(open), *e = strstr(b, close);
+		if (!e || e > end) return 0;
+		size_t k = (size_t)(e - b);
+		if (k >= n) k = n - 1;
+		memcpy(out, b, k);
+		out[k] = 0;
+		copyline(ws(out), out, n);
+		return out[0] != 0;
+	}
+	return 0;
+}
+
+/* Claude Code puts "<task-notification>" blocks into a user message when a background task ends.
+ * Every status ends the agent; a status we do not know counts as "completed" */
+static int notifications(const char *s, long long when, MemoFn fn, void *ud)
+{
+	static const char open[] = "<task-notification>", close[] = "</task-notification>";
+	int n = 0;
+	for (const char *p = s; (p = strstr(p, open)) != NULL;) {
+		const char *e = strstr(p, close);
+		char id[96], status[32];
+		if (!e) e = p + strlen(p);
+		if (tag_text(p, e, "tool-use-id", id, sizeof id)) {
+			const char *st = "completed";
+			if (tag_text(p, e, "status", status, sizeof status) &&
+			    (!strcmp(status, "failed") || !strcmp(status, "killed") || !strcmp(status, "stopped")))
+				st = status;
+			fn(ud, MEMO_AGENT_DONE, when, id, st);
+			n++;
+		}
+		p = e;
+		if (!*p) break;
+		p += sizeof close - 1;
+	}
+	return n;
+}
+
+/* an agent's start: name = the call id, text = "<type>\x1f<description>" */
+static void emit_agent(MemoFn fn, void *ud, long long when, const char *id, const char *type, const char *desc)
+{
+	char text[320];
+	snprintf(text, sizeof text, "%s" MEMO_SEP "%s", type ? type : "", desc ? desc : "");
+	fn(ud, MEMO_AGENT, when, id ? id : "", text);
+}
+
 static int claude_line(const char *root, const char *type, long long when, MemoState *st, MemoFn fn, void *ud)
 {
 	const char *msg = jkey(root, "message"), *content, *it = NULL, *el;
 	int n = 0;
-	if (!msg || *msg != '{' || !(content = jkey(msg, "content")) || *content != '[') return 0;
+	if (!msg || *msg != '{' || !(content = jkey(msg, "content"))) return 0;
+	if (*content == '"') { /* a plain string: a background task's notification arrives this way */
+		if (jeq(type, "user") && agents_on(st)) {
+			char *s = jstrdup(content);
+			if (s) n += notifications(s, when, fn, ud);
+			free(s);
+		}
+		return n;
+	}
+	if (*content != '[') return 0;
 	while ((el = jnext(content, &it)) != NULL) {
 		if (*el != '{') continue;
 		const char *t = jkey(el, "type");
@@ -365,23 +447,53 @@ static int claude_line(const char *root, const char *type, long long when, MemoS
 			n += emit_text(fn, ud, MEMO_TEXT, when, jkey(el, "text"));
 		} else if (jeq(type, "assistant") && jeq(t, "tool_use")) {
 			char *name = jstrdup(jkey(el, "name")), *id = jstrdup(jkey(el, "id")), target[256];
-			tool_target(jkey(el, "input"), target, sizeof target);
-			if (name) { remember(st, id, name); fn(ud, MEMO_TOOL, when, name, target); n++; }
+			const char *input = jkey(el, "input");
+			tool_target(input, target, sizeof target);
+			if (name) {
+				remember(st, id, name);
+				fn(ud, MEMO_TOOL, when, name, target);
+				n++;
+				if (agents_on(st) && is_agent_tool(name) && input && *input == '{') {
+					char *sub = jstrdup(jkey(input, "subagent_type")), *desc = jstrdup(jkey(input, "description"));
+					char d1[200];
+					firstline(desc ? desc : "", d1, sizeof d1);
+					emit_agent(fn, ud, when, id, sub, d1);
+					free(sub); free(desc);
+					n++;
+				}
+			}
 			free(name); free(id);
 		} else if (jeq(type, "user") && jeq(t, "tool_result")) {
 			const char *e = jkey(el, "is_error");
-			if (e && !strncmp(e, "true", 4)) {
-				char *id = jstrdup(jkey(el, "tool_use_id"));
-				fn(ud, MEMO_FAIL, when, recall(st, id), "");
-				free(id);
+			char *id = jstrdup(jkey(el, "tool_use_id"));
+			const char *nm = recall(st, id);
+			int failed = e && !strncmp(e, "true", 4);
+			if (failed) {
+				fn(ud, MEMO_FAIL, when, nm, "");
 				n++;
 			}
+			if (agents_on(st) && id && is_agent_tool(nm)) {
+				/* the first result of a background agent only says it started (async_launched) */
+				const char *tr = jkey(root, "toolUseResult");
+				int async = span_has(el, jskip(el), "async_launched") || (tr && span_has(tr, jskip(tr), "async_launched"));
+				if (!async) {
+					fn(ud, MEMO_AGENT_DONE, when, id, failed ? "failed" : "completed");
+					n++;
+				}
+			}
+			free(id);
+		} else if (jeq(type, "user") && jeq(t, "text") && agents_on(st)) {
+			char *s = jstrdup(jkey(el, "text"));
+			if (s) n += notifications(s, when, fn, ud);
+			free(s);
 		}
 	}
 	return n;
 }
 
-static int codex_line(const char *root, long long when, MemoFn fn, void *ud)
+/* Codex logs the assistant's words twice: a response_item "message" and an event_msg "agent_message".
+ * Only the response_item is read (side_memo_line ignores event_msg), so each message shows once */
+static int codex_line(const char *root, long long when, MemoState *st, MemoFn fn, void *ud)
 {
 	const char *p = jkey(root, "payload"), *t, *arr, *it = NULL, *el;
 	int n = 0;
@@ -390,7 +502,7 @@ static int codex_line(const char *root, long long when, MemoFn fn, void *ud)
 	if (jeq(t, "reasoning") && (arr = jkey(p, "summary")) && *arr == '[') {
 		while ((el = jnext(arr, &it)) != NULL)
 			if (*el == '{') n += emit_text(fn, ud, MEMO_THINK, when, jkey(el, "text"));
-	} else if ((jeq(t, "message") && jeq(jkey(p, "role"), "assistant")) || jeq(t, "agent_message")) {
+	} else if (jeq(t, "message") && jeq(jkey(p, "role"), "assistant")) {
 		if ((arr = jkey(p, "content")) && *arr == '[')
 			while ((el = jnext(arr, &it)) != NULL)
 				if (*el == '{') n += emit_text(fn, ud, MEMO_TEXT, when, jkey(el, "text"));
@@ -399,8 +511,15 @@ static int codex_line(const char *root, long long when, MemoFn fn, void *ud)
 		if (jeq(t, "function_call")) { /* arguments is JSON inside a string */
 			char *args = jstrdup(jkey(p, "arguments"));
 			if (args) tool_target(ws(args), target, sizeof target);
+			if (agents_on(st) && name && !strcmp(name, "spawn_agent") && args && *ws(args) == '{') {
+				char *kind = jstrdup(jkey(ws(args), "agent_type")), *task = jstrdup(jkey(ws(args), "task_name")),
+				     *cid = jstrdup(jkey(p, "call_id"));
+				emit_agent(fn, ud, when, cid, kind, task);
+				n++;
+				free(kind); free(task); free(cid);
+			}
 			free(args);
-		} else {
+		} else { /* exec (code mode): the first line of the input */
 			char *in = jstrdup(jkey(p, "input"));
 			if (in) firstline(in, target, sizeof target);
 			free(in);
@@ -419,7 +538,7 @@ int side_memo_line(const char *line, MemoState *st, MemoFn fn, void *ud)
 	long long when = side_iso_time(ts);
 	free(ts);
 	if (jeq(type, "assistant") || jeq(type, "user")) return claude_line(root, type, when, st, fn, ud);
-	if (jeq(type, "response_item")) return codex_line(root, when, fn, ud);
+	if (jeq(type, "response_item")) return codex_line(root, when, st, fn, ud);
 	return 0;
 }
 
@@ -433,6 +552,54 @@ int side_codex_cwd(const char *text, char *out, size_t n)
 	if (cwd) snprintf(out, n, "%s", cwd);
 	free(cwd);
 	return out[0] != 0;
+}
+
+static void str_into(const char *v, char *out, size_t n)
+{
+	char *s = jstrdup(v);
+	if (n && out[0] == 0 && s) snprintf(out, n, "%s", s);
+	free(s);
+}
+
+int side_codex_child(const char *text, CodexChild *c)
+{
+	const char *root = ws(text), *p, *src, *sub = NULL, *spawn = NULL;
+	memset(c, 0, sizeof *c);
+	if (*root != '{' || !jeq(jkey(root, "type"), "session_meta") || !(p = jkey(root, "payload")) || *p != '{') return 0;
+	if ((src = jkey(p, "source")) && *src == '{' && (sub = jkey(src, "subagent")) && *sub == '{')
+		spawn = jkey(sub, "thread_spawn");
+	if (spawn && *spawn != '{') spawn = NULL;
+	c->child = spawn != NULL || jeq(jkey(p, "thread_source"), "subagent");
+	if (!c->child) return 0;
+	str_into(jkey(p, "parent_thread_id"), c->parent, sizeof c->parent);
+	str_into(jkey(p, "agent_role"), c->role, sizeof c->role);
+	str_into(jkey(p, "agent_nickname"), c->nick, sizeof c->nick);
+	if (spawn) {
+		str_into(jkey(spawn, "parent_thread_id"), c->parent, sizeof c->parent);
+		str_into(jkey(spawn, "agent_role"), c->role, sizeof c->role);
+		str_into(jkey(spawn, "agent_nickname"), c->nick, sizeof c->nick);
+	}
+	return 1;
+}
+
+int side_codex_done(const char *text)
+{
+	size_t e = text ? strlen(text) : 0;
+	for (int step = 0; step < 8 && e > 0; step++) {
+		size_t b;
+		while (e > 0 && (text[e - 1] == '\n' || text[e - 1] == '\r' || text[e - 1] == ' ' || text[e - 1] == '\t')) e--;
+		if (!e) break;
+		for (b = e; b > 0 && text[b - 1] != '\n'; b--) {}
+		const char *root = ws(text + b), *p;
+		if (*root == '{' && jeq(jkey(root, "type"), "event_msg") && (p = jkey(root, "payload")) && *p == '{') {
+			const char *t = jkey(p, "type");
+			if (jeq(t, "task_complete")) return 1;
+			/* Codex writes these after task_complete, so they do not mean the work went on */
+			if (jeq(t, "token_count") || jeq(t, "item_completed")) { e = b; continue; }
+		}
+		return 0;
+	}
+	return 0;
 }
 
 /* ---------- the shell's folder: OSC 7, OSC 9;9 and Git Bash's title ---------- */
@@ -500,4 +667,158 @@ int side_title_cwd(const char *title, char *out, size_t n)
 	while ((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')) p++;
 	if (p == title || p - title > 16 || p[0] != ':' || p[1] != '/') return 0;
 	return side_win_path(p + 1, out, n);
+}
+
+/* ---------- the commit graph (lanes, like VS Code's Git Graph) ---------- */
+
+static int is_hex(const char *s, size_t n)
+{
+	if (n < 4) return 0;
+	for (size_t i = 0; i < n; i++)
+		if (hexv(s[i]) < 0) return 0;
+	return 1;
+}
+
+/* the sep-separated field at *pp (up to \x1f or the end of the line), copied; moves *pp past the separator */
+static int git_field(const char **pp, char *out, size_t n)
+{
+	const char *p = *pp, *e = p;
+	while (*e && *e != '\x1f' && *e != '\n' && *e != '\r') e++;
+	size_t k = (size_t)(e - p);
+	if (k >= n) k = n - 1;
+	memcpy(out, p, k);
+	out[k] = 0;
+	*pp = *e == '\x1f' ? e + 1 : e;
+	return 1;
+}
+
+static void git_ref(GitCommit *c, const char *tok)
+{
+	int kind = REF_LOCAL;
+	if (c->nref >= GRAPH_MAXREF || !*tok) return;
+	if (!strncmp(tok, "HEAD -> ", 8)) { kind = REF_HEAD; tok += 8; }
+	else if (!strcmp(tok, "HEAD")) kind = REF_HEAD;
+	else if (!strncmp(tok, "tag: ", 5)) { kind = REF_TAG; tok += 5; }
+	else if (!strncmp(tok, "origin/", 7) || !strncmp(tok, "upstream/", 9)) kind = REF_REMOTE;
+	else {
+		size_t k = strlen(tok);
+		if (k > 5 && !strcmp(tok + k - 5, "/HEAD")) kind = REF_REMOTE;
+	}
+	c->ref[c->nref].kind = kind;
+	snprintf(c->ref[c->nref].name, sizeof c->ref[0].name, "%s", tok);
+	c->nref++;
+}
+
+int side_git_commit(const char *line, GitCommit *c)
+{
+	char par[GRAPH_MAXPAR * 72 + 80], refs[GRAPH_MAXREF * 72];
+	const char *p = line;
+	memset(c, 0, sizeof *c);
+	if (!p) return 0;
+	git_field(&p, c->hash, sizeof c->hash);
+	if (!is_hex(c->hash, strlen(c->hash)) || *p == 0 || p[-1] != '\x1f') { c->hash[0] = 0; return 0; }
+	git_field(&p, par, sizeof par);
+	git_field(&p, refs, sizeof refs);
+	git_field(&p, c->subject, sizeof c->subject);
+	git_field(&p, c->author, sizeof c->author);
+	git_field(&p, c->ago, sizeof c->ago);
+	for (char *q = par; *q && c->nparent < GRAPH_MAXPAR;) {
+		while (*q == ' ') q++;
+		char *e = q;
+		while (*e && *e != ' ') e++;
+		if (e > q) {
+			size_t k = (size_t)(e - q);
+			if (k >= sizeof c->parent[0]) k = sizeof c->parent[0] - 1;
+			memcpy(c->parent[c->nparent], q, k);
+			c->parent[c->nparent++][k] = 0;
+		}
+		q = e;
+	}
+	for (char *q = refs; *q;) {
+		char *e = strstr(q, ", ");
+		if (e) *e = 0;
+		git_ref(c, q);
+		if (!e) break;
+		q = e + 2;
+	}
+	return 1;
+}
+
+static void seg(GraphSeg *a, int *n, int from, int to, int color)
+{
+	if (*n >= GRAPH_MAXSEG) return;
+	a[*n].from = from; a[*n].to = to; a[*n].color = color;
+	(*n)++;
+}
+
+static int in_list(const GitCommit *c, int from, int n, const char *hash)
+{
+	for (int i = from; i < n; i++)
+		if (!strcmp(c[i].hash, hash)) return 1;
+	return 0;
+}
+
+int side_graph_layout(const GitCommit *c, int n, GraphRow *rows)
+{
+	const char *lane[GRAPH_MAXCOL] = { 0 }; /* the hash each column waits for, or NULL when free */
+	int lcol[GRAPH_MAXCOL] = { 0 }, nextcolor = 0, widest = 0;
+	for (int i = 0; i < n; i++) {
+		GraphRow *r = &rows[i];
+		const char *h = c[i].hash;
+		int col = -1, top = 0, placed[GRAPH_MAXCOL] = { 0 };
+		memset(r, 0, sizeof *r);
+		for (int j = 0; j < GRAPH_MAXCOL; j++) {
+			if (!lane[j]) continue;
+			top = j + 1;
+			if (col < 0 && !strcmp(lane[j], h)) col = j;
+		}
+		if (col < 0) { /* a branch tip: nothing waited for it */
+			for (int j = 0; j < GRAPH_MAXCOL && col < 0; j++)
+				if (!lane[j]) col = j;
+			if (col < 0) col = GRAPH_MAXCOL - 1;
+			lcol[col] = nextcolor++ % GRAPH_COLORS;
+		}
+		r->col = col;
+		r->color = lcol[col];
+		/* upper half: every waiting column comes in; those waiting for this commit end at its dot */
+		for (int j = 0; j < GRAPH_MAXCOL; j++) {
+			if (!lane[j]) continue;
+			seg(r->up, &r->nup, j, !strcmp(lane[j], h) ? col : j, lcol[j]);
+		}
+		for (int j = 0; j < GRAPH_MAXCOL; j++)
+			if (lane[j] && !strcmp(lane[j], h)) lane[j] = NULL;
+		lane[col] = NULL;
+		/* lower half: the parents */
+		for (int p = 0; p < c[i].nparent; p++) {
+			const char *ph = c[i].parent[p];
+			int j = -1;
+			if (!in_list(c, i + 1, n, ph)) { r->cut = 1; continue; } /* beyond the list: the line stops */
+			for (int k = 0; k < GRAPH_MAXCOL; k++)
+				if (lane[k] && !strcmp(lane[k], ph)) { j = k; break; }
+			if (j >= 0) { /* another column already waits for it: join that one */
+				seg(r->down, &r->ndown, col, j, lcol[j]);
+				continue;
+			}
+			if (p == 0 && !lane[col]) {
+				j = col;
+			} else {
+				for (int k = 0; k < GRAPH_MAXCOL && j < 0; k++)
+					if (!lane[k]) j = k;
+				if (j < 0) { r->cut = 1; continue; } /* out of columns */
+				lcol[j] = nextcolor++ % GRAPH_COLORS;
+			}
+			lane[j] = ph;
+			placed[j] = 1;
+			seg(r->down, &r->ndown, col, j, lcol[j]);
+		}
+		for (int j = 0; j < GRAPH_MAXCOL; j++) {
+			if (!lane[j]) continue;
+			if (j + 1 > top) top = j + 1;
+			if (!placed[j]) seg(r->down, &r->ndown, j, j, lcol[j]);
+		}
+		if (col + 1 > top) top = col + 1;
+		r->ncols = top;
+		if (top > widest) widest = top;
+	}
+	return widest;
 }
