@@ -76,7 +76,7 @@ static const Theme themes[] = {
 
 static struct {
 	WCHAR font[LF_FACESIZE], jpfont[LF_FACESIZE], shell[MAX_PATH], sideshell[MAX_PATH], editor[MAX_PATH];
-	int size, pad, opacity, blink, cols, rows, scrollback, linespace;
+	int size, side_size, pad, opacity, blink, cols, rows, scrollback, linespace;
 	int left, right; /* side column widths, per mille of the window */
 	unsigned c[16], fg, bg, cursor, sel, bar;
 	WCHAR image[MAX_PATH];            /* a picture drawn faintly behind the main terminal */
@@ -188,6 +188,7 @@ static void load_settings(void)
 	INI_STR(L"side_shell", L"powershell.exe -NoLogo", cfg.sideshell, MAX_PATH);
 	INI_STR(L"editor", L"", cfg.editor, MAX_PATH);
 	cfg.size = INI_INT(L"size", 12);
+	cfg.side_size = INI_INT(L"side_size", 0);
 	cfg.pad = INI_INT(L"padding", 8);
 	cfg.opacity = INI_INT(L"opacity", 100);
 	cfg.blink = INI_INT(L"cursor_blink", 1);
@@ -196,6 +197,7 @@ static void load_settings(void)
 	cfg.scrollback = INI_INT(L"scrollback", 10000);
 	cfg.linespace = INI_INT(L"line_spacing", 2);
 	if (cfg.size < 5 || cfg.size > 72) cfg.size = 12;
+	if (cfg.side_size < 5 || cfg.side_size > 72) cfg.side_size = cfg.size * 2 / 3 < 5 ? 5 : cfg.size * 2 / 3; /* 0: 2/3 of size */
 	if (cfg.opacity < 20 || cfg.opacity > 100) cfg.opacity = 100;
 	if (cfg.cols < 10) cfg.cols = 100;
 	if (cfg.rows < 3) cfg.rows = 30;
@@ -281,6 +283,10 @@ static HDC memdc;
 static HBITMAP membmp;
 static HFONT font[2], jpfont[2], uifont, uibold, gfont; /* gfont: the commit list */
 static int cw, ch, ascent, ww, wh, pad, dpi = 96, fontsize;
+/* the main column and the right column have their own font size; font / jpfont / cw / ch / ascent
+ * above are the face of the pane being drawn (usepane switches them) */
+typedef struct { HFONT font[2], jpfont[2]; int cw, ch, ascent; } Face;
+static Face face[2]; /* 0 main column (size), 1 right column (side_size) */
 static int mx, mw; /* main column: x and width in pixels; left is [0,mx), right is [mx+mw,ww) */
 static int lay_l, lay_r, dragging; /* side widths (per mille); divider being dragged: 1 left, 2 right */
 static int timer_on, focused = 1, selecting, nclicks, blink_on = 1, opacity = 100;
@@ -600,16 +606,55 @@ static HFONT mkfont(const WCHAR *name, int px, int bold)
 	                   OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, name);
 }
 
+/* the cells of one face; cw / ch / ascent of the other globals are not touched */
+static void mkface(Face *f, int pt)
+{
+	int px = MulDiv(pt, dpi, 72);
+	for (int i = 0; i < 2; i++) {
+		if (f->font[i]) DeleteObject(f->font[i]);
+		if (f->jpfont[i]) DeleteObject(f->jpfont[i]);
+		f->font[i] = mkfont(cfg.font, px, i);
+		f->jpfont[i] = mkfont(cfg.jpfont, px, i);
+		if (!f->font[i] || !f->jpfont[i]) fatal(L"cannot create font");
+	}
+	HDC tmp = CreateCompatibleDC(NULL);
+	HGDIOBJ old = SelectObject(tmp, f->font[0]);
+	TEXTMETRICW tm;
+	SIZE s;
+	GetTextMetricsW(tmp, &tm);
+	GetTextExtentPoint32W(tmp, L"0", 1, &s);
+	SelectObject(tmp, old);
+	DeleteDC(tmp);
+	int ls = MulDiv(cfg.linespace, dpi, 96);
+	f->cw = s.cx > 0 ? s.cx : tm.tmAveCharWidth;
+	f->ch = tm.tmHeight + ls;
+	f->ascent = tm.tmAscent + ls / 2;
+}
+
+static void useface(int i)
+{
+	const Face *f = &face[i];
+	font[0] = f->font[0]; font[1] = f->font[1];
+	jpfont[0] = f->jpfont[0]; jpfont[1] = f->jpfont[1];
+	cw = f->cw; ch = f->ch; ascent = f->ascent;
+}
+
+/* the panes in the right column take the smaller face */
+static int sidep(const Pane *p) { return p && p != mainp && p != edp; }
+static const Face *pface(const Pane *p) { return &face[sidep(p)]; }
+
+/* draw into p from now on (gx / gy / drawrow measure with its face) */
+static void usepane(Pane *p)
+{
+	DP = p;
+	useface(sidep(p));
+}
+
 static void loadfonts(void)
 {
-	int px = MulDiv(fontsize, dpi, 72);
-	for (int i = 0; i < 2; i++) {
-		if (font[i]) DeleteObject(font[i]);
-		if (jpfont[i]) DeleteObject(jpfont[i]);
-		font[i] = mkfont(cfg.font, px, i);
-		jpfont[i] = mkfont(cfg.jpfont, px, i);
-		if (!font[i] || !jpfont[i]) fatal(L"cannot create font");
-	}
+	mkface(&face[0], fontsize);
+	mkface(&face[1], cfg.side_size);
+	useface(0);
 	if (uifont) DeleteObject(uifont);
 	if (uibold) DeleteObject(uibold);
 	uibold = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -619,20 +664,7 @@ static void loadfonts(void)
 	if (gfont) DeleteObject(gfont);
 	gfont = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 	                    OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-	memset(cov, 0, sizeof cov);
-
-	HDC tmp = CreateCompatibleDC(NULL);
-	HGDIOBJ old = SelectObject(tmp, font[0]);
-	TEXTMETRICW tm;
-	SIZE s;
-	GetTextMetricsW(tmp, &tm);
-	GetTextExtentPoint32W(tmp, L"0", 1, &s);
-	SelectObject(tmp, old);
-	DeleteDC(tmp);
-	int ls = MulDiv(cfg.linespace, dpi, 96);
-	cw = s.cx > 0 ? s.cx : tm.tmAveCharWidth;
-	ch = tm.tmHeight + ls;
-	ascent = tm.tmAscent + ls / 2;
+	memset(cov, 0, sizeof cov); /* same face names at both sizes: one coverage table */
 	pad = MulDiv(cfg.pad, dpi, 96);
 }
 
@@ -1360,7 +1392,7 @@ static void drawmemo(int x, int y, int w, int h)
 /* the parts of a pane that rows do not cover: top padding and below the last row */
 static void drawframe(Pane *p)
 {
-	int gb = p->y + pad + p->t->rows * ch;
+	int gb = p->y + pad + p->t->rows * pface(p)->ch;
 	fillbg(p->x, p->y, p->w, pad);
 	if (gb < p->y + p->h) fillbg(p->x, gb, p->w, p->y + p->h - gb);
 	term_dirty_all(p->t);
@@ -1399,7 +1431,7 @@ static struct {           /* the details of the open commit */
 	GTree *t; int nt, tcap;
 } gdet;
 
-static int growh(void) { int a = MulDiv(24, dpi, 96); return ch > a ? ch : a; }
+static int growh(void) { int a = MulDiv(24, dpi, 96); return face[1].ch > a ? face[1].ch : a; }
 static int gcolw(void) { return MulDiv(16, dpi, 96); }
 static int gnrows(void) { return gn + (gunc > 0); }
 
@@ -1997,7 +2029,7 @@ static void follow_shell(void);
 static void renderpane(Pane *p)
 {
 	Term *t = p->t;
-	DP = p;
+	usepane(p);
 	if (p->lastcy >= 0 && p->lastcy < t->rows) t->dirty[p->lastcy] = 1;
 	t->dirty[t->cy] = 1;
 	for (int y = 0; y < t->rows; y++) {
@@ -2015,7 +2047,7 @@ static void render(void)
 	Pane *ps[NPANES] = { mainp, rtermp, diffp, thinkp, toolp, edp };
 	for (int i = 0; i < NPANES; i++)
 		if (visible(ps[i])) renderpane(ps[i]);
-	DP = focusp;
+	usepane(focusp);
 	follow_shell(); /* the title, and where the shell is now */
 	InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -2064,7 +2096,7 @@ static void style_titlebar(void)
 /* split the window into left / main / right from lay_l and lay_r */
 static void columns(void)
 {
-	int minside = 0, minmain = 2 * pad + 20 * cw;
+	int minside = 0, minmain = 2 * pad + 20 * face[0].cw;
 	int l = MulDiv(ww, lay_l, 1000), r = MulDiv(ww, lay_r, 1000);
 	if (l < minside) l = minside;
 	if (r < minside) r = minside;
@@ -2091,7 +2123,7 @@ static void watch_stop(void);
 static void fitpane(Pane *p, int x, int y, int w, int h)
 {
 	p->x = x; p->y = y; p->w = w; p->h = h;
-	int cols = (w - 2 * pad) / cw, rows = (h - 2 * pad) / ch;
+	int cols = (w - 2 * pad) / pface(p)->cw, rows = (h - 2 * pad) / pface(p)->ch;
 	if (cols < 2) cols = 2;
 	if (rows < 1) rows = 1;
 	if (cols != p->t->cols || rows != p->t->rows) {
@@ -2118,15 +2150,15 @@ static void relayout(void)
 	build_bg(mx, mw);
 	int x0 = rightx(), rw = ww - x0;
 	tbh = MulDiv(30, dpi, 96);
-	rvis = rw >= 2 * pad + 8 * cw && wh >= tbh + 2 * pad + 2 * ch;
+	rvis = rw >= 2 * pad + 8 * face[1].cw && wh >= tbh + 2 * pad + 2 * face[1].ch;
 	fitpane(mainp, mx, 0, mw, wh);
 	if (edp) fitpane(edp, mx, 0, mw, wh);
 	if (rvis) {
 		fitpane(rtermp, x0, tbh, rw, wh - tbh);
 		/* the graph tab: the table fills it; while a file's diff is open the table takes 55%, then a heading, then the diff */
 		int avail = wh - tbh, gh = gdiff_open ? MulDiv(22, dpi, 96) : 0, gl = gdiff_open ? avail * 55 / 100 : avail, gd = avail - gl - gh;
-		if (gdiff_open && gd < 2 * pad + 2 * ch) { gd = 2 * pad + 2 * ch; gl = avail - gh - gd; if (gl < 0) gl = 0; }
-		if (!gdiff_open) gd = 2 * pad + 2 * ch; /* not shown: any size will do */
+		if (gdiff_open && gd < 2 * pad + 2 * face[1].ch) { gd = 2 * pad + 2 * face[1].ch; gl = avail - gh - gd; if (gl < 0) gl = 0; }
+		if (!gdiff_open) gd = 2 * pad + 2 * face[1].ch; /* not shown: any size will do */
 		SetRect(&grect, x0, tbh, x0 + rw, tbh + gl);
 		SetRect(&ghead, x0, tbh + gl, x0 + rw, tbh + gl + gh);
 		graph_clamp();
@@ -2253,7 +2285,7 @@ static int openpanes(void)
 	thinkp = newpane();
 	toolp = newpane();
 	if (!mainp || !rtermp || !diffp || !thinkp || !toolp) return 0;
-	focusp = DP = mainp;
+	focusp = mainp; usepane(mainp);
 	RECT cr;
 	GetClientRect(hwnd, &cr);
 	ww = cr.right; wh = cr.bottom;
@@ -4060,7 +4092,7 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 	Term *t = p->t;
 	/* a click moves the keyboard to a terminal; the graph and the memo only take selections */
 	if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && (p == mainp || p == rtermp || p == edp)) setfocus(p);
-	int x = clampi((px - p->x - pad) / cw, 0, t->cols - 1), y = clampi((py - p->y - pad) / ch, 0, t->rows - 1);
+	int x = clampi((px - p->x - pad) / pface(p)->cw, 0, t->cols - 1), y = clampi((py - p->y - pad) / pface(p)->ch, 0, t->rows - 1);
 	if (px < p->x + pad) x = 0;
 	if (py < p->y + pad) y = 0;
 	int mods = (wp & MK_SHIFT ? TM_SHIFT : 0) | (wp & MK_CONTROL ? TM_CTRL : 0) |
@@ -4111,7 +4143,7 @@ static void ime_position(void)
 	HIMC imc = ImmGetContext(hwnd);
 	if (!imc) return;
 	COMPOSITIONFORM cf;
-	DP = focusp; /* gx / gy measure from the focused pane */
+	usepane(focusp); /* gx / gy measure from the focused pane */
 	cf.dwStyle = CFS_POINT;
 	cf.ptCurrentPos.x = gx(T->cx);
 	cf.ptCurrentPos.y = gy(T->cy);
@@ -4185,7 +4217,7 @@ static void closeedit(void)
 	edp = NULL;
 	if (selp == e) { selp = NULL; selecting = 0; }
 	if (focusp != e) term_focus(focusp->t, 0);
-	focusp = DP = mainp;
+	focusp = mainp; usepane(mainp);
 	term_focus(mainp->t, 1);
 	resetblink();
 	freepane(e);
@@ -4316,7 +4348,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		Pane *pp = paneat(p.x, p.y);
 		if (!pp) return 0;
 		Term *t = pp->t;
-		int x = clampi((p.x - pp->x - pad) / cw, 0, t->cols - 1), y = clampi((p.y - pp->y - pad) / ch, 0, t->rows - 1);
+		int x = clampi((p.x - pp->x - pad) / pface(pp)->cw, 0, t->cols - 1), y = clampi((p.y - pp->y - pad) / pface(pp)->ch, 0, t->rows - 1);
 		if (term_mouse(t, ME_PRESS, up ? 64 : 65, x, y, ks & MK_SHIFT ? TM_SHIFT : 0)) return 0;
 		if (t->alt) { for (int i = 0; i < 3; i++) term_key(t, up ? TK_UP : TK_DOWN, 0); }
 		else { term_scroll_view(t, up ? 3 : -3); schedule(); }
@@ -4354,7 +4386,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 /* client width that leaves cfg.cols columns for the main terminal */
 static int winwidth(void)
 {
-	int main = 2 * pad + cfg.cols * cw, side = lay_l + lay_r;
+	int main = 2 * pad + cfg.cols * face[0].cw, side = lay_l + lay_r;
 	int w = side < 1000 ? MulDiv(main, 1000, 1000 - side) : main;
 	RECT wa; /* keep the side columns on screen: no wider than 95% of the work area */
 	if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0) && w > (wa.right - wa.left) * 95 / 100)
@@ -4542,7 +4574,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	wc.lpszClassName = L"nterm";
 	RegisterClassW(&wc);
 
-	RECT r = { 0, 0, winwidth(), 2 * pad + cfg.rows * ch };
+	RECT r = { 0, 0, winwidth(), 2 * pad + cfg.rows * face[0].ch };
 	AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
 	hwnd = CreateWindowW(L"nterm", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
 	                     r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
@@ -4550,7 +4582,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	if (getdpi && (int)getdpi(hwnd) != dpi) { /* opened on a monitor with another scale */
 		dpi = getdpi(hwnd);
 		loadfonts();
-		RECT r2 = { 0, 0, winwidth(), 2 * pad + cfg.rows * ch };
+		RECT r2 = { 0, 0, winwidth(), 2 * pad + cfg.rows * face[0].ch };
 		AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
 		SetWindowPos(hwnd, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
 	}
