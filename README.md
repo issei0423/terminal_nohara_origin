@@ -100,7 +100,7 @@ BIZ UDゴシック（無ければ 游ゴシック → メイリオ → MS ゴシ
 - マウスレポート（X10 / 1002 / 1003 / SGR 1006）、bracketed paste、フォーカスイベント
 - カーソル形状（DECSCUSR）、ウィンドウタイトル（OSC 0/2）、パレット変更（OSC 4）
 - 日本語入力（Windows は IMM、X11 は XIM）
-- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、コミットのグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
+- Windows: 左・メイン・右の3列（[docs/layout.md](docs/layout.md)）。左の列にリポジトリ名・ブランチと、Claude Code・Codex の使用量（30秒ごとに読み直す）、左下に「＋ 新しい nterm」（いまのフォルダで新しいウィンドウを開く）。メインのシェルで `cd` すると、左の列・グラフ・AIメモがそのフォルダに切り替わる（OSC 7・OSC 9;9・Git Bash のタイトルから読む）。右の列に、2つ目の端末、AIメモ（Claude Code・Codex の考えと使ったツールが流れる）、コミットのグラフ。ダークなタイトルバー、透明度、モニタごとの DPI スケーリング
 
 ## 意図的に入れていないもの
 

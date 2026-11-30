@@ -601,6 +601,16 @@ static void osc(Term *t)
 		snprintf(t->title, sizeof t->title, "%s", e);
 		t->title_changed = 1;
 		break;
+	case 7: /* current directory as file://host/path */
+		snprintf(t->cwd, sizeof t->cwd, "%s", e);
+		t->cwd_changed = 1;
+		break;
+	case 9: /* ConEmu / Windows Terminal: 9;9;"path" is the current directory */
+		if (e[0] == '9' && e[1] == ';') {
+			snprintf(t->cwd, sizeof t->cwd, "%s", e + 2);
+			t->cwd_changed = 1;
+		}
+		break;
 	case 4: /* set palette: 4;idx;spec[;idx;spec...] */
 		while (*e) {
 			char *spec = strchr(e, ';');

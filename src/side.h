@@ -53,4 +53,16 @@ int side_codex_cwd(const char *text, char *out, size_t n);
 /* "2026-11-29T15:42:00.123Z" -> unix seconds, 0 when it does not parse */
 long long side_iso_time(const char *s);
 
+/* ---------- the folder the shell is in ---------- */
+
+/* "/c/Users/a", "C:/Users/a/", "/cygdrive/c/x" -> "C:\Users\a". Returns 0 for paths only the shell
+ * can resolve (/usr/...) */
+int side_win_path(const char *p, char *out, size_t n);
+
+/* OSC 7 ("file://host/c/Users/a%20b") or OSC 9;9 (a path) -> Windows path. Returns 1 on success */
+int side_osc_cwd(const char *s, char *out, size_t n);
+
+/* Git Bash's window title "MINGW64:/c/Users/a" -> "C:\Users\a". Returns 1 on success */
+int side_title_cwd(const char *title, char *out, size_t n);
+
 #endif

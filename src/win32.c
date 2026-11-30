@@ -1110,8 +1110,11 @@ static int drawusage(const WCHAR *name, int have, const Usage *u, long long at, 
 	return y + gap;
 }
 
+static RECT newbtn; /* the "new nterm" button in the left column; empty when not drawn */
+
 static void drawleft(int w)
 {
+	SetRectEmpty(&newbtn);
 	if (w <= 0) return;
 	int g = MulDiv(12, dpi, 96), x = g, iw = w - 2 * g, y = g, lh = MulDiv(18, dpi, 96), th = MulDiv(24, dpi, 96);
 	fillrect(0, 0, w, wh, cfg.bar);
@@ -1126,7 +1129,17 @@ static void drawleft(int w)
 	sidetext(L"使用量", x, y, iw, lh, uifont, cfg.c[8], DT_LEFT);
 	y += lh + g / 2;
 	y = drawusage(L"Claude", side.hclaude, &side.claude, side.claude_at, x, y, iw);
-	drawusage(L"Codex", side.hcodex, &side.codex, 0, x, y, iw);
+	y = drawusage(L"Codex", side.hcodex, &side.codex, 0, x, y, iw);
+	/* bottom left: open another nterm in this folder. Hidden when the usage would be covered */
+	int bh = MulDiv(30, dpi, 96), by = wh - g - bh;
+	if (by >= y) {
+		SetRect(&newbtn, x, by, x + iw, by + bh);
+		fillrect(x, by, iw, bh, mix(cfg.c[8], cfg.bar, 22));
+		fillrect(x, by, iw, 1, mix(cfg.c[8], cfg.bar, 40));
+		sidetext(L"＋ 新しい nterm", x, by, iw, bh, uifont, cfg.fg, DT_CENTER);
+	} else {
+		SetRectEmpty(&newbtn);
+	}
 	SetTextAlign(memdc, TA_LEFT | TA_BASELINE);
 }
 
@@ -1251,6 +1264,8 @@ static void settitle(void)
 	else SetWindowTextW(hwnd, L"nterm");
 }
 
+static void follow_shell(void);
+
 static void renderpane(Pane *p)
 {
 	Term *t = p->t;
@@ -1273,7 +1288,7 @@ static void render(void)
 	for (int i = 0; i < NPANES; i++)
 		if (visible(ps[i])) renderpane(ps[i]);
 	DP = focusp;
-	if (mainp->t->title_changed) { mainp->t->title_changed = 0; settitle(); }
+	follow_shell(); /* the title, and where the shell is now */
 	InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -1872,15 +1887,19 @@ static void normdir(WCHAR *s)
 	while ((n = wcslen(s)) > 3 && s[n - 1] == L'\\') s[n - 1] = 0;
 }
 
-/* is the Codex log at path a session in this folder? (cached: a log's folder never changes) */
+/* is the Codex log at path a session in this folder? (the log's folder is cached: it never changes,
+ * but this folder does when the shell moves) */
 static int codex_here(const WCHAR *path, const WCHAR *name)
 {
-	static struct { WCHAR name[128]; int here; } cache[64];
+	static struct { WCHAR name[128], dir[MAX_PATH]; } cache[64];
 	static int next;
 	char cwd[MAX_PATH];
+	WCHAR here_d[MAX_PATH], logd[MAX_PATH] = L"";
 	int here = 0;
+	wcscpy(here_d, side.dir);
+	normdir(here_d);
 	for (int i = 0; i < 64; i++)
-		if (cache[i].name[0] && !wcscmp(cache[i].name, name)) return cache[i].here;
+		if (cache[i].name[0] && !wcscmp(cache[i].name, name)) return cache[i].dir[0] && !wcscmp(cache[i].dir, here_d);
 	/* the session_meta line is the first one: read the head of the file */
 	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
 	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1890,12 +1909,9 @@ static int codex_here(const WCHAR *path, const WCHAR *name)
 		if (b && ReadFile(f, b, 65536, &got, NULL)) {
 			b[got] = 0;
 			if (side_codex_cwd(b, cwd, sizeof cwd)) {
-				WCHAR w[MAX_PATH], d[MAX_PATH];
-				u2w(cwd, w, MAX_PATH);
-				wcscpy(d, side.dir);
-				normdir(w);
-				normdir(d);
-				here = !wcscmp(w, d);
+				u2w(cwd, logd, MAX_PATH);
+				normdir(logd);
+				here = !wcscmp(logd, here_d);
 			}
 		}
 		free(b);
@@ -1903,7 +1919,7 @@ static int codex_here(const WCHAR *path, const WCHAR *name)
 	}
 	wcsncpy(cache[next].name, name, 127);
 	cache[next].name[127] = 0;
-	cache[next].here = here;
+	wcscpy(cache[next].dir, logd);
 	next = (next + 1) % 64;
 	return here;
 }
@@ -1965,6 +1981,67 @@ static void memo_pick(void)
 		memo.path[0] = 0;
 		if (!thinkp->t->sb_len && thinkp->t->cy == 0 && thinkp->t->cx == 0)
 			memo_put(thinkp->t, "このフォルダの Claude Code / Codex の記録は、まだありません");
+	}
+}
+
+/* ---------- following the main shell's folder ---------- */
+
+/* the shell moved to u8 (a Windows path): point the left column, the graph and the AI memo there */
+static void setdir(const char *u8)
+{
+	WCHAR w[MAX_PATH], a[MAX_PATH], b[MAX_PATH];
+	u2w(u8, w, MAX_PATH);
+	DWORD at = GetFileAttributesW(w);
+	if (!w[0] || at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) return;
+	wcscpy(a, w);
+	wcscpy(b, side.dir);
+	normdir(a);
+	normdir(b);
+	if (!wcscmp(a, b)) return;
+	wcscpy(side.dir, w);
+	load_side();
+	graph_sig = 1; /* never a real signature: the next check runs git in the new folder */
+	graph_refresh();
+	memo.who = 0;  /* forget the old folder's log, then look for this one's */
+	memo.path[0] = 0;
+	memo_clear();
+	memo_pick();
+	drawsides();
+	schedule();
+}
+
+/* the main shell tells where it is through OSC 7 / OSC 9;9, or (Git Bash) through its title */
+static void follow_shell(void)
+{
+	Term *m = mainp->t;
+	char p[MAX_PATH * 3];
+	if (m->cwd_changed) {
+		m->cwd_changed = 0;
+		if (side_osc_cwd(m->cwd, p, sizeof p)) setdir(p);
+	}
+	if (m->title_changed) {
+		m->title_changed = 0;
+		settitle();
+		if (side_title_cwd(m->title, p, sizeof p)) setdir(p);
+	}
+}
+
+/* another nterm window, in the folder the shell is in now */
+static void newwindow(void)
+{
+	WCHAR exe[MAX_PATH];
+	DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+	if (!n || n >= MAX_PATH) return;
+	WCHAR cmd[MAX_PATH + 2];
+	_snwprintf(cmd, MAX_PATH + 2, L"\"%ls\"", exe);
+	cmd[MAX_PATH + 1] = 0;
+	STARTUPINFOW si;
+	PROCESS_INFORMATION pi;
+	ZeroMemory(&si, sizeof si);
+	si.cb = sizeof si;
+	if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, side.dir[0] ? side.dir : NULL, &si, &pi)) {
+		CloseHandle(pi.hProcess);
+		CloseHandle(pi.hThread);
 	}
 }
 
@@ -2176,6 +2253,11 @@ static void mouse(UINT msg, WPARAM wp, LPARAM lp)
 		else if (msg == WM_LBUTTONUP) { dragging = 0; ReleaseCapture(); }
 		return;
 	}
+	POINT pt = { px, py };
+	if (!selecting && PtInRect(&newbtn, pt)) {
+		if (msg == WM_LBUTTONUP) newwindow();
+		return;
+	}
 	if (msg == WM_LBUTTONDOWN && !selecting && (dragging = ondivider(px))) { SetCapture(hwnd); return; }
 	int ti = tabat(px, py);
 	if (ti >= 0 && !selecting) {
@@ -2359,7 +2441,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			POINT p;
 			GetCursorPos(&p);
 			ScreenToClient(h, &p);
-			LPCWSTR c = (dragging || ondivider(p.x)) ? IDC_SIZEWE : tabat(p.x, p.y) >= 0 ? IDC_HAND
+			LPCWSTR c = (dragging || ondivider(p.x)) ? IDC_SIZEWE
+			            : (tabat(p.x, p.y) >= 0 || PtInRect(&newbtn, p)) ? IDC_HAND
 			            : paneat(p.x, p.y) ? IDC_IBEAM : IDC_ARROW;
 			SetCursor(LoadCursorW(NULL, c));
 			return TRUE;
