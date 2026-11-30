@@ -42,6 +42,37 @@ nterm 自身が描く。入力は受けない。
 
 - Claude の値は、statusline が書いたときのもの。Claude Code が動いていない間は更新されない（古いときは、何分前の値かを薄く出す）
 - OpenCode・Antigravity は対象にしない
+- 使用量の下から「＋ 新しい nterm」の上までは、**係**の木に使う（下の「係のグラフ」）
+
+## 係のグラフ（左の列の余った所）
+
+持ち主：「係のグラフは実際に出た係を左のサイドの余ったところにお願いします」（2026-11-30）。AIメモが追っている記録（Claude Code か Codex）が出した係を、1行ずつ木の形で描く。
+
+```
+ 係
+ Claude                    1 動いている
+ ├ ✓ thinker  IDE作り直し…       5m
+ ├ ● executor T3 自前の git…     3m
+ └ ✗ verifier check the findi…  40s
+```
+
+- 根は、いま追っている記録の種類（Claude か Codex）。右に「N 動いている」（無ければ「N 件」）
+- 動いている間は黄の丸（0.7秒ごとに濃淡が変わる）、済みは緑の ✓、失敗（failed・killed・stopped）は赤の ✗。経過時間（`45s`・`3m`・`1h5m`）を右に薄く。種類は太字、説明は薄く、入りきらない説明は切る
+- 入りきらないときは、新しい係を残して「… 古い N 件」にする（最大 48 件を覚える）
+- 窓が低くて使用量の下に3行も取れないときは出さない（＋ ボタンのほうを先に守る）
+
+**Claude Code**：`src/win32.c` の `ag_poll` が、AIメモとは別に、記録を**ファイルの始めから**読む（AIメモは最後の300行だけだが、係は何時間も前に始まっていることがある）。始まりは assistant の `tool_use`（`name` が `Agent` か `Task`。`subagent_type`・`description`）。終わりは次の2つ。
+
+1. **task-notification**。実物の記録では、user の発言ではなく、`{"type":"queue-operation","operation":"enqueue","content":"<task-notification>…"}` と、`{"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>…"}}` の形で出る。中の `tool-use-id` と `status`（completed・failed・killed・stopped）を読む。T1 の部品（`side_memo_line`）は user の行しか見ておらず、実物では終わりが取れなかったので、`src/side.c` に足した（`operation` が `remove` の行は enqueue の繰り返しなので読まない）
+2. 前景で動かした係の `tool_result`（`async_launched` でないもの）
+
+背景で出した係の `tool_result` は「起動した」だけで、`toolUseResult.status` が `async_launched`（これは実物のとおりに取れていた）。終わりの通知は同じ id で何度も来ることがある（再開されたとき）。Bash の背景コマンドも同じ通知を出すが、係の一覧に無い id は読み捨てる。
+
+**Codex**：`ag_scan_codex` が、0.7秒ごとに今日と昨日の `~/.codex/sessions/YYYY/MM/DD/*.jsonl`（各日 64 ファイルまで）を見て、先頭の `session_meta` の `parent_thread_id` が、いま追っているセッションの id（ファイル名の終わりの36文字）である子を係として出す。種類は `agent_role`、説明は `agent_path` の最後（`/root/<task_name>`）、始まりはファイルを作った時刻。子の最後の行が `task_complete` なら済み（`side_codex_done`。トークン数などの行は読み飛ばす）。Codex の記録には失敗の印が無いので、✗ は出ない。親の記録にある `spawn_agent` の呼び出しは使わない（子の記録が実際に出たものだけを出すため）。先頭行の読み取り結果は名前で覚えておく（400件）。
+
+**AIメモは子のセッションに乗り移らない**：`memo_pick` は、`parent_thread_id` を持つ（子の）記録を選ばない。子は親と同じフォルダで、親より新しく書かれるため、これが無いとAIメモが子に移ってしまう。
+
+確かめ方：`NTERM_DUMP_SIDE` の `# agents` の節（`agent <動いている|済み|失敗> <種類> <経過> <説明> id=…`）と、`memo-log`（追っている記録）。`tests/agents.ps1` が、見本の記録を `CLAUDE_CONFIG_DIR`・`CODEX_HOME` の下に作り、追記して、3秒以内に 動いている → 済み・失敗 になることを見る。
 
 ## メイン
 

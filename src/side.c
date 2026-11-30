@@ -539,6 +539,25 @@ int side_memo_line(const char *line, MemoState *st, MemoFn fn, void *ud)
 	free(ts);
 	if (jeq(type, "assistant") || jeq(type, "user")) return claude_line(root, type, when, st, fn, ud);
 	if (jeq(type, "response_item")) return codex_line(root, when, st, fn, ud);
+	if (agents_on(st)) {
+		/* In real Claude Code logs the end of a background agent is not a user message: the harness writes the
+		 * "<task-notification>" as {"type":"queue-operation","operation":"enqueue","content":"<task-notification>..."}
+		 * and again as {"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>..."}}
+		 * (the "remove" operation repeats the enqueue and is skipped) */
+		const char *text = NULL;
+		if (jeq(type, "queue-operation") && jeq(jkey(root, "operation"), "enqueue")) {
+			text = jkey(root, "content");
+		} else if (jeq(type, "attachment")) {
+			const char *a = jkey(root, "attachment");
+			if (a && *a == '{' && jeq(jkey(a, "type"), "queued_command")) text = jkey(a, "prompt");
+		}
+		if (text && *text == '"') {
+			char *s = jstrdup(text);
+			int n = s ? notifications(s, when, fn, ud) : 0;
+			free(s);
+			return n;
+		}
+	}
 	return 0;
 }
 
@@ -574,7 +593,9 @@ int side_codex_child(const char *text, CodexChild *c)
 	str_into(jkey(p, "parent_thread_id"), c->parent, sizeof c->parent);
 	str_into(jkey(p, "agent_role"), c->role, sizeof c->role);
 	str_into(jkey(p, "agent_nickname"), c->nick, sizeof c->nick);
+	str_into(jkey(p, "agent_path"), c->path, sizeof c->path);
 	if (spawn) {
+		str_into(jkey(spawn, "agent_path"), c->path, sizeof c->path);
 		str_into(jkey(spawn, "parent_thread_id"), c->parent, sizeof c->parent);
 		str_into(jkey(spawn, "agent_role"), c->role, sizeof c->role);
 		str_into(jkey(spawn, "agent_nickname"), c->nick, sizeof c->nick);

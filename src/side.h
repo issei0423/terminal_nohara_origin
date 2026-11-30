@@ -67,6 +67,7 @@ typedef struct {
 	char parent[72]; /* parent_thread_id */
 	char role[40];   /* agent_role */
 	char nick[40];   /* agent_nickname */
+	char path[96];   /* agent_path, "/root/<task_name>" */
 } CodexChild;
 int side_codex_child(const char *text, CodexChild *c);
 

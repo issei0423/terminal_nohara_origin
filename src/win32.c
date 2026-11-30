@@ -1120,6 +1120,113 @@ static int drawusage(const WCHAR *name, int have, const Usage *u, long long at, 
 	return y + gap;
 }
 
+/* ---------- the agents (係) of the followed AI session: a tree in the left column under the usage ---------- */
+
+#define MAXAG 48
+typedef struct {
+	char id[100], kind[48], desc[120], thread[48]; /* thread: a Codex child's thread id */
+	long long start, end;                          /* unix seconds; end = 0 while it runs */
+	int state;                                     /* 0 running, 1 done, 2 failed */
+} Agent;
+static struct { Agent a[MAXAG]; int n, who, phase; } ag; /* who: 1 Claude, 2 Codex (whose log the AI memo follows), 0 none */
+
+static void aa_disc(float cx, float cy, float r, float ri, uint32_t rgb, RECT clip);
+
+static void fmtelapsed(long long s, WCHAR *out, int n)
+{
+	if (s < 0) s = 0;
+	if (s < 60) _snwprintf(out, n, L"%llds", s);
+	else if (s < 3600) _snwprintf(out, n, L"%lldm", s / 60);
+	else _snwprintf(out, n, L"%lldh%lldm", s / 3600, s % 3600 / 60);
+	out[n - 1] = 0;
+}
+
+static int ag_running(void)
+{
+	int k = 0;
+	for (int i = 0; i < ag.n; i++) k += ag.a[i].state == 0;
+	return k;
+}
+
+/* the root (Claude / Codex) and one line per agent: ● running (yellow, pulsing), a green check when done, a red cross when
+ * it failed. The newest agents stay when the room is short */
+static void drawagents(int x, int y, int w, int ybot)
+{
+	int lh = MulDiv(18, dpi, 96), g = MulDiv(12, dpi, 96), r4 = MulDiv(4, dpi, 96);
+	if (!ag.who || ybot - y < lh * 3) return;
+	uint32_t muted = mix(cfg.fg, cfg.bar, 68), line = mix(cfg.c[8], cfg.bar, 60);
+	long long now = (long long)time(NULL);
+	WCHAR t[64];
+	RECT clip = { x, y, x + w, ybot };
+	sidetext(L"係", x, y, w, lh, uifont, mix(cfg.fg, cfg.bar, 55), DT_LEFT);
+	y += lh + g / 3;
+	int run = ag_running();
+	sidetext(ag.who == 1 ? L"Claude" : L"Codex", x, y, w, lh, uibold, cfg.fg, DT_LEFT);
+	if (ag.n) {
+		_snwprintf(t, 64, run ? L"%d 動いている" : L"%d 件", run ? run : ag.n);
+		t[63] = 0;
+		sidetext(t, x, y, w, lh, uifont, run ? cfg.c[3] : muted, DT_RIGHT);
+	}
+	y += lh;
+	int cap = (ybot - y) / lh, first = 0, hidden = 0;
+	if (ag.n == 0) {
+		sidetext(L"まだありません", x + lh, y, w - lh, lh, uifont, muted, DT_LEFT);
+		return;
+	}
+	if (cap < 1) return;
+	if (ag.n > cap) { int shown = cap > 1 ? cap - 1 : 0; first = ag.n - shown; hidden = first; }
+	int rows = ag.n - first + (hidden ? 1 : 0), row = 0;
+	int cx = x + lh / 2 - MulDiv(2, dpi, 96), stub = MulDiv(8, dpi, 96);
+	if (hidden) {
+		fillrect(cx, y, 1, lh / 2 + 1, line);
+		_snwprintf(t, 64, L"… 古い %d 件", hidden);
+		t[63] = 0;
+		sidetext(t, cx + stub + MulDiv(6, dpi, 96), y, w - lh, lh, uifont, muted, DT_LEFT);
+		row++;
+	}
+	for (int i = first; i < ag.n; i++, row++) {
+		const Agent *a = &ag.a[i];
+		int top = y + row * lh, mid = top + lh / 2, last = row == rows - 1;
+		fillrect(cx, top, 1, last ? lh / 2 + 1 : lh, line);
+		fillrect(cx, mid, stub, 1, line);
+		int ix = cx + stub + MulDiv(7, dpi, 96);
+		uint32_t col = a->state == 0 ? (ag.phase ? cfg.c[3] : mix(cfg.c[3], cfg.bar, 45)) : a->state == 1 ? cfg.c[2] : cfg.c[1];
+		if (a->state == 0) {
+			GdiFlush();
+			aa_disc((float)ix, (float)mid, (float)r4 - .5f, 0.f, col, clip);
+		} else {
+			HPEN pen = CreatePen(PS_SOLID, MulDiv(2, dpi, 96) > 1 ? MulDiv(2, dpi, 96) : 1, cref(col));
+			HGDIOBJ op = SelectObject(memdc, pen);
+			int s = r4 - 1;
+			if (a->state == 1) { /* a check */
+				MoveToEx(memdc, ix - s, mid, NULL); LineTo(memdc, ix - s / 3, mid + s); LineTo(memdc, ix + s + 1, mid - s);
+			} else { /* a cross */
+				MoveToEx(memdc, ix - s, mid - s, NULL); LineTo(memdc, ix + s + 1, mid + s + 1);
+				MoveToEx(memdc, ix + s, mid - s, NULL); LineTo(memdc, ix - s - 1, mid + s + 1);
+			}
+			SelectObject(memdc, op);
+			DeleteObject(pen);
+		}
+		/* the elapsed time on the right, the kind in bold, then the description */
+		WCHAR el[24], kd[48], ds[120];
+		fmtelapsed((a->end ? a->end : now) - a->start, el, 24);
+		SIZE se, sk;
+		SelectObject(memdc, uifont);
+		GetTextExtentPoint32W(memdc, el, (int)wcslen(el), &se);
+		sidetext(el, x, top, w, lh, uifont, muted, DT_RIGHT);
+		u2w(a->kind[0] ? a->kind : "agent", kd, 48);
+		SelectObject(memdc, uibold);
+		GetTextExtentPoint32W(memdc, kd, (int)wcslen(kd), &sk);
+		int tx = ix + r4 + MulDiv(6, dpi, 96), room = x + w - (int)se.cx - MulDiv(8, dpi, 96) - tx;
+		if (room < 8) continue;
+		if (sk.cx > room) sk.cx = room;
+		sidetext(kd, tx, top, (int)sk.cx, lh, uibold, a->state == 2 ? cfg.c[1] : cfg.fg, DT_LEFT);
+		u2w(a->desc, ds, 120);
+		if (ds[0] && room - (int)sk.cx > MulDiv(24, dpi, 96))
+			sidetext(ds, tx + (int)sk.cx + MulDiv(8, dpi, 96), top, room - (int)sk.cx - MulDiv(8, dpi, 96), lh, uifont, muted, DT_LEFT);
+	}
+}
+
 static RECT newbtn; /* the "new nterm" button in the left column; empty when not drawn */
 
 static void drawleft(int w)
@@ -1142,6 +1249,10 @@ static void drawleft(int w)
 	y = drawusage(L"Codex", side.hcodex, &side.codex, 0, x, y, iw);
 	/* bottom left: open another nterm in this folder. Hidden when the usage would be covered */
 	int bh = MulDiv(30, dpi, 96), by = wh - g - bh;
+	if (ag.who && by - g > y + lh * 3) { /* the agents fill what is left between the usage and the button */
+		fillrect(x, y, iw, 1, mix(cfg.c[8], cfg.bar, 35));
+		drawagents(x, y + g, iw, by - g);
+	}
 	if (by >= y) {
 		SetRect(&newbtn, x, by, x + iw, by + bh);
 		fillrect(x, by, iw, bh, mix(cfg.c[8], cfg.bar, 22));
@@ -2667,6 +2778,22 @@ static void dump_side(void)
 			}
 		}
 	}
+	/* the agents of the followed AI session: state is 動いている / 済み / 失敗 */
+	{
+		long long now = (long long)time(NULL);
+		WideCharToMultiByte(CP_UTF8, 0, memo.path, -1, u8, sizeof u8, NULL, NULL);
+		fprintf(f, "memo-log %s %s\n", memo.who == 1 ? "claude" : memo.who == 2 ? "codex" : "none", u8);
+		fprintf(f, "# agents %s %d\n", ag.who == 1 ? "claude" : ag.who == 2 ? "codex" : "none", ag.n);
+		for (int i = 0; i < ag.n; i++) {
+			const Agent *a = &ag.a[i];
+			WCHAR el[24];
+			char el8[48];
+			fmtelapsed((a->end ? a->end : now) - a->start, el, 24);
+			WideCharToMultiByte(CP_UTF8, 0, el, -1, el8, sizeof el8, NULL, NULL);
+			fprintf(f, "agent %s %s %s %s id=%s\n", a->state == 0 ? "動いている" : a->state == 1 ? "済み" : "失敗", a->kind, el8,
+			        a->desc, a->id);
+		}
+	}
 	fprintf(f, "# diff\n");
 	writescreen(f, diffp->t);
 	fprintf(f, "# diff text (the whole output without colors, at most 400 lines)\n");
@@ -3173,6 +3300,11 @@ static void memo_feed(const char *b, size_t n)
 	np[memo.plen] = 0;
 }
 
+static void ag_poll(void);
+static void ag_reset(int who);
+static void ag_scan_codex(void);
+static void left_redraw(void);
+
 /* read what has been added to the log since the last time */
 static void memo_poll(void)
 {
@@ -3204,6 +3336,7 @@ static void memo_poll(void)
 	}
 	if (GetFileTime(f, NULL, NULL, &ft)) memo.mtime = ft2unix(ft);
 	CloseHandle(f);
+	ag_poll(); /* the agents, from the same log */
 }
 
 /* where to start reading so that the recent part of the log is shown: back from the end until
@@ -3243,7 +3376,11 @@ static void memo_open(const WCHAR *path, int who)
 	memo_clear();
 	memo.off = memo_start(path); /* the recent part only */
 	memo.skip = memo.off > 0;
+	ag_reset(who);               /* the agents come from the whole log */
 	memo_poll();
+	if (who == 2) ag_scan_codex();
+	left_redraw();
+	dump_side();
 }
 
 /* "C:/Users/a/" -> "c:\users\a" for comparing folders */
@@ -3254,41 +3391,266 @@ static void normdir(WCHAR *s)
 	while ((n = wcslen(s)) > 3 && s[n - 1] == L'\\') s[n - 1] = 0;
 }
 
-/* is the Codex log at path a session in this folder? (the log's folder is cached: it never changes,
- * but this folder does when the shell moves) */
-static int codex_here(const WCHAR *path, const WCHAR *name)
+/* What a Codex log says about itself (its first line, session_meta), cached by file name: the folder, and whether it is a
+ * sub-agent's session (then of which parent). It never changes, but the folder we look for does when the shell moves */
+typedef struct {
+	WCHAR name[128], dir[MAX_PATH]; /* dir: the folder the session ran in, normalized */
+	int child, done;                /* child: a sub-agent's session; done: its task_complete was seen */
+	char parent[72], role[40], nick[40], path[96];
+	long long start;                /* when the file was created, unix seconds */
+} CxInfo;
+#define NCX 400
+
+static CxInfo *cx_info(const WCHAR *path, const WCHAR *name)
 {
-	static struct { WCHAR name[128], dir[MAX_PATH]; } cache[64];
+	static CxInfo cx[NCX], unknown;
 	static int next;
 	char cwd[MAX_PATH];
-	WCHAR here_d[MAX_PATH], logd[MAX_PATH] = L"";
-	int here = 0;
-	wcscpy(here_d, side.dir);
-	normdir(here_d);
-	for (int i = 0; i < 64; i++)
-		if (cache[i].name[0] && !wcscmp(cache[i].name, name)) return cache[i].dir[0] && !wcscmp(cache[i].dir, here_d);
-	/* the session_meta line is the first one: read the head of the file */
+	CodexChild ch;
+	for (int i = 0; i < NCX; i++)
+		if (cx[i].name[0] && !wcscmp(cx[i].name, name)) return &cx[i];
+	memset(&unknown, 0, sizeof unknown);
 	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
 	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f != INVALID_HANDLE_VALUE) {
-		char *b = malloc(65537);
-		DWORD got = 0;
-		if (b && ReadFile(f, b, 65536, &got, NULL)) {
-			b[got] = 0;
-			if (side_codex_cwd(b, cwd, sizeof cwd)) {
-				u2w(cwd, logd, MAX_PATH);
-				normdir(logd);
-				here = !wcscmp(logd, here_d);
+	if (f == INVALID_HANDLE_VALUE) return &unknown;
+	char *b = malloc(65537);
+	DWORD got = 0;
+	FILETIME created;
+	int ok = 0;
+	/* the session_meta line is the first one: read the head of the file */
+	if (b && ReadFile(f, b, 65536, &got, NULL)) {
+		b[got] = 0;
+		if (side_codex_cwd(b, cwd, sizeof cwd)) {
+			ok = 1;
+			u2w(cwd, unknown.dir, MAX_PATH);
+			normdir(unknown.dir);
+			if (side_codex_child(b, &ch) && ch.child) {
+				unknown.child = 1;
+				snprintf(unknown.parent, sizeof unknown.parent, "%s", ch.parent);
+				snprintf(unknown.role, sizeof unknown.role, "%s", ch.role);
+				snprintf(unknown.nick, sizeof unknown.nick, "%s", ch.nick);
+				snprintf(unknown.path, sizeof unknown.path, "%s", ch.path);
 			}
+			if (GetFileTime(f, &created, NULL, NULL)) unknown.start = ft2unix(created);
+		}
+	}
+	free(b);
+	CloseHandle(f);
+	if (!ok) { memset(&unknown, 0, sizeof unknown); return &unknown; } /* not written yet: look again next time */
+	wcsncpy(unknown.name, name, 127);
+	cx[next] = unknown;
+	CxInfo *r = &cx[next];
+	next = (next + 1) % NCX;
+	return r;
+}
+
+/* is the Codex log at path a session of the user in this folder? A sub-agent's session never is: the AI memo
+ * must not hop onto it */
+static int codex_here(const WCHAR *path, const WCHAR *name)
+{
+	WCHAR here_d[MAX_PATH];
+	wcscpy(here_d, side.dir);
+	normdir(here_d);
+	CxInfo *c = cx_info(path, name);
+	return c->dir[0] && !c->child && !wcscmp(c->dir, here_d);
+}
+
+/* "rollout-2026-11-27T13-52-23-01a21b53-2174-7040-a9cf-8709508a0012.jsonl" -> the thread id at the end */
+static int cx_id(const WCHAR *name, char *out)
+{
+	size_t n = wcslen(name);
+	if (n < 6 + 36) return 0;
+	for (int i = 0; i < 36; i++) {
+		WCHAR c = name[n - 6 - 36 + i];
+		if (c > 127) return 0;
+		out[i] = (char)c;
+	}
+	out[36] = 0;
+	return 1;
+}
+
+/* ---------- the agents (係): who the followed AI started, and whether they are still running ---------- */
+
+/* A second reader of the same log, from the very start of the file (an agent may have begun long before the part the
+ * AI memo shows). Claude: Agent tool calls, and the end as a task-notification (or a foreground agent's result).
+ * Codex: the sub-agents' own session logs, found by parent_thread_id (ag_scan_codex) */
+static struct { long long off; char *part; size_t plen; MemoState st; } agr;
+
+static void left_redraw(void)
+{
+	if (!memdc || mx <= 0) return;
+	drawleft(mx - divw());
+	InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void ag_reset(int who)
+{
+	ag.n = 0;
+	ag.who = who;
+	free(agr.part);
+	memset(&agr, 0, sizeof agr);
+	agr.st.agents = 1;
+}
+
+static Agent *ag_find(const char *id)
+{
+	for (int i = 0; i < ag.n; i++)
+		if (!strcmp(ag.a[i].id, id)) return &ag.a[i];
+	return NULL;
+}
+
+/* add an agent (kept in the order they started); when full, the oldest finished one goes, else the oldest */
+static Agent *ag_add(const char *id, const char *kind, const char *desc, long long start)
+{
+	Agent *a = ag_find(id);
+	if (a) return a;
+	if (ag.n == MAXAG) {
+		int drop = 0;
+		for (int i = 0; i < ag.n; i++)
+			if (ag.a[i].state != 0) { drop = i; break; }
+		memmove(&ag.a[drop], &ag.a[drop + 1], (size_t)(ag.n - drop - 1) * sizeof ag.a[0]);
+		ag.n--;
+	}
+	if (start <= 0) start = (long long)time(NULL);
+	int at = ag.n;
+	while (at > 0 && ag.a[at - 1].start > start) at--;
+	memmove(&ag.a[at + 1], &ag.a[at], (size_t)(ag.n - at) * sizeof ag.a[0]);
+	a = &ag.a[at];
+	memset(a, 0, sizeof *a);
+	snprintf(a->id, sizeof a->id, "%s", id);
+	snprintf(a->kind, sizeof a->kind, "%s", kind);
+	clean(a->desc, desc, sizeof a->desc);
+	a->start = start;
+	ag.n++;
+	return a;
+}
+
+static int ag_changed;
+
+static void ag_emit(void *ud, int kind, long long when, const char *name, const char *text)
+{
+	(void)ud;
+	if (ag.who != 1) return;
+	if (kind == MEMO_AGENT) {
+		char type[48];
+		const char *sep = strstr(text, MEMO_SEP);
+		size_t k = sep ? (size_t)(sep - text) : strlen(text);
+		if (k >= sizeof type) k = sizeof type - 1;
+		memcpy(type, text, k);
+		type[k] = 0;
+		ag_add(name, type, sep ? sep + strlen(MEMO_SEP) : "", when);
+		ag_changed = 1;
+	} else if (kind == MEMO_AGENT_DONE) {
+		Agent *a = ag_find(name); /* an id of a background command is not one of ours */
+		if (a) {
+			a->state = !strcmp(text, "completed") ? 1 : 2;
+			a->end = when > 0 ? when : (long long)time(NULL);
+			ag_changed = 1;
+		}
+	}
+}
+
+static void ag_feed(const char *b, size_t n)
+{
+	if (agr.plen + n > (64u << 20)) agr.plen = 0; /* a runaway line: drop it */
+	char *np = realloc(agr.part, agr.plen + n + 1);
+	if (!np) return;
+	agr.part = np;
+	memcpy(np + agr.plen, b, n);
+	agr.plen += n;
+	np[agr.plen] = 0;
+	char *s = np, *e = np + agr.plen, *nl;
+	while ((nl = memchr(s, '\n', (size_t)(e - s))) != NULL) {
+		*nl = 0;
+		/* only the lines that can matter: agent calls, results (they carry a tool_use_id) and notifications */
+		if (strstr(s, "\"Agent\"") || strstr(s, "\"Task\"") || strstr(s, "tool_use_id") || strstr(s, "task-notification"))
+			side_memo_line(s, &agr.st, ag_emit, NULL);
+		s = nl + 1;
+	}
+	agr.plen = (size_t)(e - s);
+	memmove(np, s, agr.plen);
+	np[agr.plen] = 0;
+}
+
+/* read what the followed Claude log has gained since the last time (the whole file the first time, 16 MB a call) */
+static void ag_poll(void)
+{
+	if (ag.who != 1 || !memo.path[0]) return;
+	HANDLE f = CreateFileW(memo.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	LARGE_INTEGER sz;
+	if (GetFileSizeEx(f, &sz)) {
+		if (sz.QuadPart < agr.off) ag_reset(ag.who); /* rewritten */
+		LARGE_INTEGER o;
+		o.QuadPart = agr.off;
+		long long left = sz.QuadPart - agr.off;
+		if (left > (16 << 20)) left = 16 << 20;
+		char *b = left > 0 && SetFilePointerEx(f, o, NULL, FILE_BEGIN) ? malloc(65536) : NULL;
+		while (b && left > 0) {
+			DWORD got = 0, want = left > 65536 ? 65536 : (DWORD)left;
+			if (!ReadFile(f, b, want, &got, NULL) || !got) break;
+			ag_feed(b, got);
+			agr.off += got;
+			left -= got;
 		}
 		free(b);
-		CloseHandle(f);
 	}
-	wcsncpy(cache[next].name, name, 127);
-	cache[next].name[127] = 0;
-	wcscpy(cache[next].dir, logd);
-	next = (next + 1) % 64;
-	return here;
+	CloseHandle(f);
+	if (ag_changed) { ag_changed = 0; left_redraw(); dump_side(); }
+}
+
+/* Codex: the agents are the sub-agent sessions (today's and yesterday's logs) whose parent is the followed session */
+static void ag_scan_codex(void)
+{
+	char pid[48];
+	WCHAR root[MAX_PATH];
+	const WCHAR *nm = wcsrchr(memo.path, L'\\');
+	int changed = 0;
+	if (ag.who != 2 || !nm || !cx_id(nm + 1, pid)) return;
+	if (!homedir(L"CODEX_HOME", L".codex", root) || wcslen(root) > MAX_PATH - 64) return;
+	wcscat(root, L"\\sessions");
+	time_t now = time(NULL);
+	for (int day = 0; day < 2; day++) {
+		time_t tt = now - (time_t)day * 86400;
+		struct tm *l = localtime(&tt);
+		WCHAR dp[MAX_PATH], f[64][128];
+		long long mt[64];
+		if (!l) continue;
+		_snwprintf(dp, MAX_PATH, L"%ls\\%04d\\%02d\\%02d", root, l->tm_year + 1900, l->tm_mon + 1, l->tm_mday);
+		dp[MAX_PATH - 1] = 0;
+		int nf = listdir(dp, L"*.jsonl", 0, f, mt, 64);
+		for (int i = 0; i < nf; i++) {
+			WCHAR fp[MAX_PATH];
+			char tid[48];
+			_snwprintf(fp, MAX_PATH, L"%ls\\%ls", dp, f[i]);
+			fp[MAX_PATH - 1] = 0;
+			CxInfo *c = cx_info(fp, f[i]);
+			if (!c->child || strcmp(c->parent, pid) || !cx_id(f[i], tid)) continue;
+			if (!c->done) { /* the end: task_complete is the last thing written */
+				char *tail = slurp(fp, 65536, NULL);
+				c->done = tail && side_codex_done(tail);
+				free(tail);
+			}
+			const char *task = strrchr(c->path, '/');
+			Agent *a = ag_find(tid);
+			if (!a) { a = ag_add(tid, c->role[0] ? c->role : "agent", task ? task + 1 : c->nick, c->start); changed = 1; }
+			int state = c->done ? 1 : 0;
+			long long end = c->done ? mt[i] : 0;
+			if (a->state != state || a->end != end) { a->state = state; a->end = end; changed = 1; }
+			if (a->start == 0) a->start = c->start;
+		}
+	}
+	if (changed || ag_changed) { ag_changed = 0; left_redraw(); dump_side(); }
+}
+
+/* every 0.7 s: the Codex children's state, the pulse of the yellow dots, the elapsed times */
+static void ag_tick(void)
+{
+	int before = ag.n;
+	if (ag.who == 2) ag_scan_codex();
+	ag.phase ^= 1;
+	if (ag.who && ag_running() > 0 && ag.n == before) left_redraw();
 }
 
 /* follow the newest log of this folder: Claude Code's or Codex's, whichever was written last */
@@ -3346,6 +3708,7 @@ static void memo_pick(void)
 	} else if (!bw && !memo.any) {
 		memo.who = 0;
 		memo.path[0] = 0;
+		if (ag.who) { ag_reset(0); left_redraw(); }
 		if (!thinkp->t->sb_len && thinkp->t->cy == 0 && thinkp->t->cx == 0)
 			memo_put(thinkp->t, "このフォルダの Claude Code / Codex の記録は、まだありません");
 	}
@@ -3371,6 +3734,7 @@ static void setdir(const char *u8)
 	graph_refresh();
 	memo.who = 0;  /* forget the old folder's log, then look for this one's */
 	memo.path[0] = 0;
+	ag_reset(0);
 	memo_clear();
 	memo_pick();
 	drawsides();
@@ -3795,6 +4159,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			static int ticks;
 			if (++ticks % 4 == 0) memo_pick(); /* about every 3 s: has another session become the newest? */
 			memo_poll();
+			ag_tick();
 		} else if (wp == TIMER_BLINK && mainp) {
 			blink_on = !blink_on;
 			T->dirty[T->cy] = 1;

@@ -270,6 +270,33 @@ static void agents(void)
 	st.agents = 1;
 	CHECK(side_memo_line("{\"type\":\"user\",\"message\":{\"content\":\"please fix it\"}}", &st, got, &g) == 0);
 
+	/* the real shape of a finished background agent: queue-operation (enqueue, remove) and an attachment, not a user line */
+	const char *qnote = "<task-notification>\\n<task-id>aa8b</task-id>\\n<tool-use-id>toolu_A9</tool-use-id>\\n"
+	                    "<output-file>C:\\\\x\\\\aa8b.output</output-file>\\n<status>completed</status>\\n"
+	                    "<summary>Agent \\\"T1\\\" finished</summary>\\n<note>fires each time</note>\\n</task-notification>";
+	char qline[1200];
+	snprintf(qline, sizeof qline, "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"2026-11-30T05:43:50.214Z\","
+	         "\"sessionId\":\"s\",\"content\":\"%s\"}", qnote);
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line(qline, &st, got, &g) == 1);
+	CHECK(g.kind[0] == MEMO_AGENT_DONE && !strcmp(g.name[0], "toolu_A9") && !strcmp(g.text[0], "completed"));
+	CHECK(g.when[0] == side_iso_time("2026-11-30T05:43:50.214Z"));
+	snprintf(qline, sizeof qline, "{\"type\":\"queue-operation\",\"operation\":\"remove\",\"timestamp\":\"2026-11-30T05:44:03Z\","
+	         "\"sessionId\":\"s\",\"content\":\"%s\"}", qnote);
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line(qline, &st, got, &g) == 0); /* remove repeats the enqueue */
+	snprintf(qline, sizeof qline, "{\"parentUuid\":\"p\",\"isSidechain\":false,\"attachment\":{\"type\":\"queued_command\","
+	         "\"prompt\":\"%s\"},\"type\":\"attachment\",\"timestamp\":\"2026-11-30T05:44:04Z\"}", qnote);
+	memset(&g, 0, sizeof g);
+	CHECK(side_memo_line(qline, &st, got, &g) == 1 && !strcmp(g.name[0], "toolu_A9"));
+	/* another attachment is not a notification; with the flag off nothing is read */
+	CHECK(side_memo_line("{\"type\":\"attachment\",\"attachment\":{\"type\":\"hook_success\",\"content\":\"<task-notification>\"}}", &st, got, &g) == 0);
+	{
+		MemoState off;
+		memset(&off, 0, sizeof off);
+		CHECK(side_memo_line(qline, &off, got, &g) == 0);
+	}
+
 	/* Codex: spawn_agent (call_id and arguments as in a real rollout) */
 	memset(&g, 0, sizeof g);
 	const char *cs = "{\"timestamp\":\"2026-11-30T01:10:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\","
@@ -303,6 +330,7 @@ static void codex2(void)
 		"\"thread_source\":\"subagent\",\"agent_nickname\":\"Feynman\",\"agent_role\":\"researcher\",\"agent_path\":\"/root/analyze_layout\"}}\n{...";
 	CHECK(side_codex_child(kid, &c) == 1 && c.child);
 	CHECK(!strcmp(c.parent, "019aaaaa-0000-7000-8000-000000000001") && !strcmp(c.role, "researcher") && !strcmp(c.nick, "Feynman"));
+	CHECK(!strcmp(c.path, "/root/analyze_layout"));
 
 	/* only the nested source tells (an older shape): still a child, fields from thread_spawn */
 	CHECK(side_codex_child("{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\",\"source\":{\"subagent\":{\"thread_spawn\":"
