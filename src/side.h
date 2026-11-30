@@ -96,7 +96,7 @@ enum { REF_HEAD = 1, REF_LOCAL, REF_REMOTE, REF_TAG };
 #define GRAPH_MAXPAR 8   /* parents kept per commit (more are dropped) */
 #define GRAPH_MAXREF 12  /* refs kept per commit */
 #define GRAPH_MAXCOL 32  /* columns (lanes) */
-#define GRAPH_COLORS 8   /* colour numbers 0..7, handed out round and round */
+#define GRAPH_COLORS 12  /* colour numbers 0..11, handed out round and round (Git Graph's 12 lane colours) */
 #define GRAPH_MAXSEG 48  /* lines per half row */
 
 typedef struct {

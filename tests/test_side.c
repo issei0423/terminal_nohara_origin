@@ -505,6 +505,13 @@ static void graph(void)
 		CHECK(w <= GRAPH_MAXCOL && w >= 1);
 		for (int i = 0; i < GRAPH_MAXCOL + 4; i++)
 			CHECK(mr[i].col >= 0 && mr[i].col < GRAPH_MAXCOL && mr[i].nup <= GRAPH_MAXSEG && mr[i].ndown <= GRAPH_MAXSEG);
+		/* the lanes use all of Git Graph's 12 colours, and never a number outside 0..11 */
+		int seen[GRAPH_COLORS] = { 0 }, distinct = 0;
+		for (int i = 0; i < GRAPH_MAXCOL + 4; i++) {
+			CHECK(mr[i].color >= 0 && mr[i].color < GRAPH_COLORS);
+			if (mr[i].color >= 0 && mr[i].color < GRAPH_COLORS && !seen[mr[i].color]++) distinct++;
+		}
+		CHECK(GRAPH_COLORS == 12 && distinct == 12);
 	}
 	CHECK(side_graph_layout(cm, 0, rw) == 0);
 }
